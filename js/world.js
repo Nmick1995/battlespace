@@ -12,6 +12,16 @@ import { rand, clamp } from './core.js';
 
 export const GRID = 10;
 
+// Sky colours for each sector: two nebula colours, a highlight colour and overall brightness.
+const SKIES = {
+  clear: [[0.30, 0.06, 0.50], [0.03, 0.28, 0.50], [0.85, 0.30, 0.12], 0.55],
+  asteroids: [[0.34, 0.20, 0.12], [0.16, 0.20, 0.30], [0.90, 0.50, 0.18], 0.55],
+  nebula: [[0.62, 0.06, 0.46], [0.05, 0.46, 0.36], [0.95, 0.35, 0.55], 1.0],
+  storm: [[0.06, 0.14, 0.58], [0.16, 0.40, 0.72], [0.55, 0.60, 1.00], 0.62],
+  flare: [[0.62, 0.20, 0.05], [0.42, 0.10, 0.16], [1.00, 0.55, 0.15], 0.85],
+  boss: [[0.52, 0.03, 0.06], [0.22, 0.03, 0.20], [1.00, 0.22, 0.10], 0.75],
+};
+
 const NOISE_GLSL = `
 float hash(vec3 p){ p = fract(p*0.3183099 + .1); p *= 17.0; return fract(p.x*p.y*p.z*(p.x+p.y+p.z)); }
 float noise(vec3 x){ vec3 i = floor(x); vec3 f = fract(x); f = f*f*(3.0-2.0*f);
@@ -57,9 +67,12 @@ export class World {
 
   buildSky() {
     this.skyMat = new THREE.ShaderMaterial({
-      uniforms: { time: { value: 0 } },
+      uniforms: {
+        time: { value: 0 }, gain: { value: SKIES.clear[3] },
+        colA: { value: new THREE.Color(...SKIES.clear[0]) }, colB: { value: new THREE.Color(...SKIES.clear[1]) }, colC: { value: new THREE.Color(...SKIES.clear[2]) },
+      },
       vertexShader: `varying vec3 vDir; void main(){ vDir = position; gl_Position = projectionMatrix*modelViewMatrix*vec4(position,1.0); }`,
-      fragmentShader: `uniform float time; varying vec3 vDir; ${NOISE_GLSL}
+      fragmentShader: `uniform float time; uniform float gain; uniform vec3 colA; uniform vec3 colB; uniform vec3 colC; varying vec3 vDir; ${NOISE_GLSL}
         void main(){
           vec3 d = normalize(vDir);
           float n1 = fbm(d*2.3 + vec3(0.0, 0.0, time*0.003));
@@ -67,13 +80,12 @@ export class World {
           float n3 = fbm(d*9.0 - 3.0);
           float bx = d.y*1.8 + 0.35*(n1-0.5) + 0.15;
           float band = exp(-bx*bx*4.0);
-          vec3 purple = vec3(0.30,0.06,0.50), teal = vec3(0.03,0.28,0.50), orange = vec3(0.85,0.30,0.12);
-          vec3 col = mix(purple, teal, smoothstep(0.35,0.65,n2)) * pow(n1, 2.6) * 2.2 * (0.25 + band);
-          col += orange * pow(max(0.0, n2-0.52), 1.6) * 2.4 * band * n1;
+          vec3 col = mix(colA, colB, smoothstep(0.35,0.65,n2)) * pow(n1, 2.6) * 2.2 * (0.25 + band);
+          col += colC * pow(max(0.0, n2-0.52), 1.6) * 2.4 * band * n1;
           col *= 0.45 + 0.55*smoothstep(0.3, 0.62, n3);
           // faint dense star glow in the band
           col += vec3(0.5,0.55,0.7) * pow(n3, 6.0) * band * 0.6;
-          gl_FragColor = vec4(col*0.55, 1.0);
+          gl_FragColor = vec4(col*gain, 1.0);
         }`,
       side: THREE.BackSide, depthWrite: false, depthTest: false,
     });
@@ -112,6 +124,21 @@ export class World {
     this.scene.add(this.stars);
   }
 
+  setSector(id) {
+    const [a, b, c, gain] = SKIES[id] || SKIES.clear, u = this.skyMat.uniforms;
+    u.colA.value.setRGB(...a); u.colB.value.setRGB(...b); u.colC.value.setRGB(...c);
+    this.skyGain = u.gain.value = gain;
+    this.sunSprite.material.color.setRGB(1.6, 1.4, 1.1).multiplyScalar(id === 'flare' ? 1.8 : 1);
+    this.sunSprite.scale.setScalar(id === 'flare' ? 1700 : 900);
+    this.lightning = id === 'storm' ? 0 : -1; // -1: no lightning in this sector
+  }
+
+  // Render scale and shadows. standard: 1 pixel per CSS pixel. high: full display resolution. low: 75% and no shadows.
+  setQuality(q) {
+    this.composer.setPixelRatio(q === 'high' ? Math.min(devicePixelRatio, 1.75) : q === 'low' ? 0.75 : 1);
+    this.sun.castShadow = q !== 'low';
+  }
+
   buildLights() {
     this.sunDir = new THREE.Vector3(0.9, 0.55, -0.35).normalize();
     const sun = (this.sun = new THREE.DirectionalLight(0xfff1dc, 3.2));
@@ -142,6 +169,7 @@ export class World {
     for (const [tex, size, col] of [[t0, 900, new THREE.Color(1.6, 1.4, 1.1)], [t2, 2600, new THREE.Color(0.6, 0.35, 0.2)], [t1, 1500, new THREE.Color(0.5, 0.7, 1)]]) {
       const sp = new THREE.Sprite(new THREE.SpriteMaterial({ map: tex, color: col, blending: THREE.AdditiveBlending, depthWrite: false, transparent: true, fog: false }));
       sp.position.copy(sunPos); sp.scale.setScalar(size); sp.renderOrder = -5;
+      if (tex === t0) this.sunSprite = sp;
       this.scene.add(sp);
     }
   }
@@ -368,6 +396,10 @@ export class World {
 
   render(dt, t) {
     this.skyMat.uniforms.time.value = t;
+    if (this.lightning >= 0) {
+      this.lightning = Math.random() < dt * 0.5 ? 1 : this.lightning * Math.exp(-dt * 5);
+      this.skyMat.uniforms.gain.value = this.skyGain * (1 + this.lightning * 1.6 * (0.6 + 0.4 * Math.random()));
+    }
     this.starMat.uniforms.time.value = t;
     this.dustMat.uniforms.time.value = t;
     this.cine.uniforms.time.value = t % 100;
@@ -499,6 +531,7 @@ export class Grid {
   }
 
   disposeMarker(m) {
+    if (m.userData.shared) { this.markers.remove(m); return; } // geometry and material belong to the asteroid belt
     // label textures are per-marker; every other map is shared and must be kept
     m.traverse((o) => { if (o.geometry) o.geometry.dispose(); if (o.material) { if (o === m.userData.label) o.material.map.dispose(); o.material.dispose(); } });
     this.markers.remove(m);
@@ -522,6 +555,30 @@ export class Grid {
     g.userData.cell = r * 10 + c; g.userData.kind = 'miss';
     this.markers.add(g);
     return g;
+  }
+
+  // Asteroid blocking a cell. Uses the belt's rock model and material.
+  addRock(r, c, geo, mat) {
+    const m = new THREE.Mesh(geo, mat), k = r * 10 + c;
+    m.scale.setScalar(rand(1.15, 1.45));
+    m.rotation.set(rand(0, 6), rand(0, 6), rand(0, 6));
+    m.position.copy(this.cellToWorld(r, c, 0.6)).sub(this.center);
+    m.castShadow = m.receiveShadow = true;
+    Object.assign(m.userData, { cell: k, kind: 'rock', shared: true, spin: rand(-0.12, 0.12) });
+    this.markers.add(m);
+  }
+
+  // Decoy buoy: a small beacon the enemy reads as a ship section.
+  addDecoy(r, c) {
+    const g = new THREE.Group();
+    const hull = new THREE.Mesh(new THREE.OctahedronGeometry(0.62), new THREE.MeshStandardMaterial({ color: 0x5b6b78, metalness: 0.8, roughness: 0.35 }));
+    hull.scale.y = 1.5; hull.castShadow = true;
+    const band = new THREE.Mesh(new THREE.TorusGeometry(1.0, 0.07, 8, 40), new THREE.MeshBasicMaterial({ color: new THREE.Color(0.5, 2.6, 2.0), toneMapped: false }));
+    band.rotation.x = -Math.PI / 2;
+    g.add(hull, band);
+    g.position.copy(this.cellToWorld(r, c, 1.3)).sub(this.center);
+    Object.assign(g.userData, { cell: r * 10 + c, kind: 'decoy', pulse: band, spin: 0.7 });
+    this.markers.add(g);
   }
 
   // Sensor contact: an intact ship section is known to be on this cell.
@@ -580,9 +637,10 @@ export class Grid {
     return g;
   }
 
-  update(t) {
+  update(t, dt = 0) {
     this.mat.uniforms.time.value = t;
     for (const m of this.markers.children) {
+      if (m.userData.spin) m.rotation.y += m.userData.spin * dt;
       if (m.userData.ember) {
         m.userData.ember.material.opacity = (0.55 + 0.35 * Math.sin(t * 6 + m.position.x)) * (m.userData.dim ? 0.2 : 1);
         m.userData.ember.scale.setScalar(2.6 + 0.4 * Math.sin(t * 4 + m.position.z));

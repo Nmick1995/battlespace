@@ -4,17 +4,12 @@ import * as THREE from 'three';
 import { RoundedBoxGeometry } from 'three/addons/geometries/RoundedBoxGeometry.js';
 import { rand, clamp } from './core.js';
 import { COLORS, TEX } from './fx.js';
+import { SHIP_TYPES } from './rules.js';
 
 export const CELL = 4;
 export const HOVER = 1.5;
 
-export const SHIP_TYPES = [
-  { id: 'carrier', name: 'Carrier', cls: 'LEVIATHAN-CLASS CARRIER', len: 5, weapon: 'missile', weaponName: 'VLS MISSILE SWARM' },
-  { id: 'battleship', name: 'Battleship', cls: 'DREADNOUGHT-CLASS BATTLESHIP', len: 4, weapon: 'plasma', weaponName: 'TWIN PLASMA BATTERIES' },
-  { id: 'cruiser', name: 'Cruiser', cls: 'VANGUARD-CLASS CRUISER', len: 3, weapon: 'railgun', weaponName: 'SPINAL MAGNETIC RAILGUN' },
-  { id: 'frigate', name: 'Stealth Frigate', cls: 'PHANTOM-CLASS STEALTH FRIGATE', len: 3, weapon: 'torpedo', weaponName: 'VOID TORPEDOES' },
-  { id: 'destroyer', name: 'Destroyer', cls: 'LANCER-CLASS DESTROYER', len: 2, weapon: 'laser', weaponName: 'PULSE LASER PODS' },
-];
+export { SHIP_TYPES };
 
 export const NAMES = {
   player: { carrier: 'UES Leviathan', battleship: 'UES Indomitable', cruiser: 'UES Vanguard', frigate: 'UES Wraith', destroyer: 'UES Lancer' },
@@ -671,7 +666,7 @@ export class Ship {
     let t = 0; const life = 4, s0 = m.scale.clone();
     fx.anims.push((dt) => {
       t += dt;
-      if (t > life) { scene.remove(m); return false; }
+      if (t > life) { scene.remove(m); m.geometry.dispose(); return false; } // no longer part of the ship, so dispose() misses it
       m.position.addScaledVector(v, dt); v.multiplyScalar(Math.exp(-0.4 * dt));
       m.rotation.x += w.x * dt; m.rotation.y += w.y * dt; m.rotation.z += w.z * dt;
       if (t > life - 1) m.scale.copy(s0).multiplyScalar(life - t);

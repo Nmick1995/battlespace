@@ -40,12 +40,13 @@
   </div>
   <div class="menu-body">
     <nav class="menu-buttons">
-      <button class="mbtn primary" data-act="play"><i>01</i>ENGAGE ENEMY</button>
-      <button class="mbtn" data-act="mode"><i>02</i>BATTLE MODE: <b id="modeLabel">TACTICAL</b></button>
-      <button class="mbtn" data-act="difficulty"><i>03</i>THREAT LEVEL: <b id="diffLabel">COMMANDER</b></button>
-      <button class="mbtn" data-act="settings"><i>04</i>SYSTEMS</button>
-      <button class="mbtn" data-act="briefing"><i>05</i>BRIEFING</button>
-      <button class="mbtn" data-act="record"><i>06</i>SERVICE RECORD</button>
+      <button class="mbtn primary" data-act="campaign"><i>01</i><span id="campaignLabel">CAMPAIGN</span></button>
+      <button class="mbtn" data-act="play"><i>02</i>QUICK BATTLE</button>
+      <button class="mbtn" data-act="mode"><i>03</i>BATTLE MODE: <b id="modeLabel">TACTICAL</b></button>
+      <button class="mbtn" data-act="difficulty"><i>04</i>THREAT LEVEL: <b id="diffLabel">COMMANDER</b></button>
+      <button class="mbtn" data-act="settings"><i>05</i>SETTINGS</button>
+      <button class="mbtn" data-act="briefing"><i>06</i>BRIEFING</button>
+      <button class="mbtn" data-act="record"><i>07</i>SERVICE RECORD</button>
     </nav>
     <div class="menu-panel" id="menuPanel"></div>
   </div>
@@ -55,35 +56,55 @@
   </div>
 </div>
 
+<!-- Campaign: mission choice, upgrade choice and result -->
+<div id="campaign" class="screen">
+  <div class="camp-inner">
+    <div class="camp-top">
+      <div><div class="camp-head" id="campHead"></div><div class="camp-sub" id="campSub"></div></div>
+      <div class="camp-track" id="campTrack"></div>
+    </div>
+    <div class="camp-body">
+      <div class="camp-cards" id="campCards"></div>
+      <div class="camp-info" id="campInfo"></div>
+    </div>
+    <div class="camp-buttons">
+      <button class="hbtn" id="btnCampMenu">MAIN MENU</button>
+      <button class="hbtn" id="btnAbandon">ABANDON CAMPAIGN</button>
+    </div>
+  </div>
+</div>
+
 <!-- In-game HUD -->
 <div id="hud" class="hidden">
   <div class="hud-top">
     <div class="turn" id="turnBanner">DEPLOY YOUR FLEET</div>
-    <div class="turn-sub" id="turnSub">Position all five vessels on your grid</div>
+    <div class="turn-sub" id="turnSub">Place all 5 ships on your grid</div>
   </div>
 
   <div class="panel left" id="fleetPanel">
-    <div class="panel-h">YOUR FLEET</div>
+    <div class="panel-h" id="fleetHead">YOUR FLEET</div>
     <div class="panel-list" id="fleetList"></div>
+    <div class="map hidden" id="mapBox" title="Switch view (V)"><div class="map-h" id="mapHead"></div><canvas id="map" width="400" height="400"></canvas></div>
   </div>
   <div class="panel right" id="enemyPanel">
-    <div class="panel-h red">HOSTILE FLEET</div>
+    <div class="panel-h red" id="enemyHead">HOSTILE FLEET</div>
     <div class="panel-list" id="enemyList"></div>
     <div class="stats" id="stats"></div>
+    <div class="effects" id="effects"></div>
   </div>
 
   <div class="log" id="log"></div>
 
   <div class="hud-buttons">
     <button class="hbtn" id="btnView" title="Toggle view (V)">⇅ VIEW</button>
-    <button class="hbtn" id="btnMute" title="Mute (M)">♪ AUDIO</button>
+    <button class="hbtn" id="btnSettings" title="Settings">⚙ SETTINGS</button>
     <button class="hbtn" id="btnExit" title="Main menu">✕ MENU</button>
   </div>
 
   <div class="placement" id="placement">
     <div class="panel-h">DEPLOYMENT</div>
     <div id="placeList"></div>
-    <div class="place-help"><b>CLICK</b> place · <b>R</b> / <b>RIGHT-CLICK</b> rotate</div>
+    <div class="place-help" id="placeHelp"></div>
     <div class="place-row">
       <button class="hbtn" id="btnRotate">⤾ ROTATE</button>
       <button class="hbtn" id="btnRandom">⟳ AUTO</button>
@@ -112,6 +133,9 @@
 <div id="skipHint">HOLD <b>SPACE</b> TO FAST-FORWARD</div>
 <div id="announce"><div class="ann-text" id="annText"></div></div>
 
+<!-- Settings and yes/no questions -->
+<div id="modal" class="screen"><div class="modal-inner menu-panel"><div id="modalBody"></div><div class="modal-buttons" id="modalButtons"></div></div></div>
+
 <!-- Game over -->
 <div id="gameover" class="screen">
   <div class="go-inner">
@@ -120,7 +144,7 @@
     <div class="go-stats" id="goStats"></div>
     <div class="go-record" id="goRecord"></div>
     <div class="go-buttons">
-      <button class="mbtn primary" id="btnAgain">RE-ENGAGE</button>
+      <button class="mbtn primary" id="btnAgain">NEW BATTLE</button>
       <button class="mbtn" id="btnMenu">MAIN MENU</button>
     </div>
   </div>

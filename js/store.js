@@ -9,6 +9,7 @@ function read() {
 
 export const save = read();
 save.settings = save.settings || {};
+save.campaign = save.campaign || { completed: {}, best: 0 }; // completed: difficulty -> count
 save.record = save.record || {}; // "mode:difficulty" -> { played, wins, streak, bestStreak, bestScore, fewestShots }
 
 export function persist() {
@@ -18,6 +19,7 @@ export function persist() {
 export function rankPoints() {
   let p = 0;
   for (const [k, v] of Object.entries(save.record)) p += (v.wins || 0) * (RANK_POINTS[k.split(':')[1]] || 0);
+  for (const [d, n] of Object.entries(save.campaign.completed)) p += n * 3 * (RANK_POINTS[d] || 0);
   return p;
 }
 export const currentRank = () => rankFor(rankPoints());
@@ -25,7 +27,7 @@ export const currentRank = () => rankFor(rankPoints());
 export function totals() {
   let played = 0, wins = 0;
   for (const v of Object.values(save.record)) { played += v.played || 0; wins += v.wins || 0; }
-  return { played, wins };
+  return { played, wins, campaigns: Object.values(save.campaign.completed).reduce((a, n) => a + n, 0), campaignBest: save.campaign.best };
 }
 
 // Record a finished battle. Returns what changed so the debrief can report it.
@@ -46,4 +48,13 @@ export function recordBattle({ mode, difficulty, win, score, shots }) {
   return { entry: e, newBest, promoted: after.index > before.index ? after : null, rank: after };
 }
 
-export function resetRecord() { save.record = {}; persist(); }
+// Record a finished campaign. Returns true for a new best campaign score.
+export function recordCampaign(run) {
+  const c = save.campaign, best = run.score > c.best;
+  if (best) c.best = run.score;
+  if (run.status === 'won') c.completed[run.difficulty] = (c.completed[run.difficulty] || 0) + 1;
+  persist();
+  return best;
+}
+
+export function resetRecord() { save.record = {}; save.campaign = { completed: {}, best: 0 }; persist(); }
