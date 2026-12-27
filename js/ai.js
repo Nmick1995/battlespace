@@ -3,17 +3,19 @@
 //  commander – hunt/target with checkerboard parity, abilities aimed with the density map
 //  admiral   – probability-density targeting over every legal remaining ship placement
 // In Tactical mode it also spends Energy on ship abilities; in Salvo mode it picks several cells per turn.
-import { N, ABILITY, ENERGY, plusCells, areaCells, lineCells } from './rules.js';
+import { N, baseMods, barrageCells, areaCells, lineCells } from './rules.js';
 
 const key = (r, c) => r * N + c;
 const cellOf = (k) => ({ r: Math.floor(k / N), c: k % N });
 const BASE_RATE = 0.17; // 17 ship sections on 100 cells
 
 export class AI {
-  constructor(level = 'commander') {
+  // mods: this side's battle modifiers. targets: lengths of the ships it is hunting.
+  constructor(level = 'commander', mods = baseMods(), targets = [5, 4, 3, 3, 2]) {
     this.level = level;
+    this.mods = mods;
     this.shots = new Map(); // key -> 'hit' | 'miss' | 'sunk' | 'pending'
-    this.remaining = [5, 4, 3, 3, 2];
+    this.remaining = targets.slice();
     this.queue = [];
     this.contacts = new Set(); // cells known to hold an intact section (torpedo sensors)
     this.scans = []; // { cells: [key], left } from Recon Sweep
@@ -41,6 +43,13 @@ export class AI {
   // Sensor results (no shot fired at these cells).
   noteClear(r, c) { if (!this.shots.has(key(r, c))) this.shots.set(key(r, c), 'miss'); }
   noteContact(r, c) { if (!this.shots.has(key(r, c))) this.contacts.add(key(r, c)); }
+  // A section it had hit was repaired: the position is still known.
+  noteRepair(r, c) {
+    const k = key(r, c);
+    this.shots.delete(k);
+    this.contacts.add(k);
+    for (const s of this.scans) if (s.cells.includes(k)) s.left++;
+  }
   noteScan(cells, count) {
     if (count <= 0) { for (const p of cells) this.noteClear(p.r, p.c); return; }
     this.scans.push({ cells: cells.map((p) => key(p.r, p.c)), left: count });
@@ -74,18 +83,19 @@ export class AI {
   }
 
   // What to do this turn: { type, cells } or { type, cell } for area abilities, { type, line } for the lance.
-  plan({ mode, energy, abilities, shots }) {
+  plan({ mode, energy, abilities, shots = 1 }) {
     if (mode === 'salvo') return { type: 'salvo', cells: this.chooseMany(shots) };
     if (mode === 'tactical' && abilities.length) {
       if (this.want && !abilities.includes(this.want)) this.want = null;
       if (!this.want && Math.random() < (this.level === 'cadet' ? 0.4 : 0.85)) this.want = abilities[Math.floor(Math.random() * abilities.length)];
-      if (this.want && energy >= ABILITY[this.want].cost) {
+      if (this.want && energy >= this.mods.costs[this.want]) {
         const act = this.useAbility(this.want);
         if (act) { this.want = null; return act; }
-        if (energy >= ENERGY.max) this.want = null; // cannot use it now and cannot save more: pick another next turn
+        if (energy >= this.mods.maxEnergy) this.want = null; // cannot use it now and cannot save more: pick another next turn
       }
     }
-    return { type: 'shot', cells: [this.choose()] };
+    const cells = this.chooseMany(shots);
+    return { type: cells.length > 1 ? 'salvo' : 'shot', cells };
   }
 
   useAbility(id) {
@@ -98,8 +108,8 @@ export class AI {
     const hunting = !this.openHits().length && !this.contacts.size;
     switch (id) {
       case 'rapid': {
-        const cells = this.top(sc, 2);
-        return cells.length === 2 ? { type: 'rapid', cells } : null;
+        const cells = this.top(sc, this.mods.rapidCells);
+        return cells.length >= 2 ? { type: 'rapid', cells } : null;
       }
       case 'torpedo': {
         const cells = this.top(sc, 1);
@@ -108,7 +118,7 @@ export class AI {
       case 'barrage': {
         let best = null, bv = 0;
         for (let r = 0; r < N; r++) for (let c = 0; c < N; c++) {
-          const cells = plusCells(r, c);
+          const cells = barrageCells(r, c, this.mods);
           if (open(cells) < 3) continue;
           const v = sum(cells) * (0.95 + Math.random() * 0.1);
           if (v > bv) { bv = v; best = { r, c }; }

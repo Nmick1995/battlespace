@@ -293,14 +293,18 @@ export class FX {
   shield(ship, impact) {
     const len = ship.len * 4;
     const geo = new THREE.SphereGeometry(1, 48, 24);
+    // A hit on the middle section of a 3- or 5-cell ship is at the ship's exact centre. The shader needs a
+    // direction, and normalizing a zero vector gives NaN (a black oval), so use straight up instead.
+    const local = ship.root.worldToLocal(impact.clone());
+    if (local.lengthSq() < 0.01) local.set(0, 1, 0);
     const mat = new THREE.ShaderMaterial({
-      uniforms: { t: { value: 0 }, impact: { value: ship.root.worldToLocal(impact.clone()) }, color: { value: new THREE.Color(0.4, 1.6, 3.2) } },
+      uniforms: { t: { value: 0 }, impact: { value: local }, color: { value: new THREE.Color(0.4, 1.6, 3.2) } },
       vertexShader: `varying vec3 vN; varying vec3 vV; varying vec3 vL;
         void main(){ vL = position; vec4 w = modelMatrix*vec4(position,1.0); vN = normalize(mat3(modelMatrix)*normal); vV = normalize(cameraPosition - w.xyz); gl_Position = projectionMatrix*viewMatrix*w; }`,
       fragmentShader: `uniform float t; uniform vec3 impact; uniform vec3 color; varying vec3 vN; varying vec3 vV; varying vec3 vL;
         void main(){
           float fres = pow(max(0.0, 1.0 - abs(dot(vN, vV))), 2.5);
-          vec2 hp = vec2(atan(vL.z, vL.x)*6.0, vL.y*10.0);
+          vec2 hp = vec2(atan(vL.z, vL.x + 1e-5)*6.0, vL.y*10.0);
           vec2 hf = abs(fract(hp + vec2(0.0, floor(hp.x)*0.5)) - 0.5);
           float hex = smoothstep(0.42, 0.5, max(hf.x*1.5, hf.y + hf.x*0.6));
           float d = distance(normalize(vL), normalize(impact));

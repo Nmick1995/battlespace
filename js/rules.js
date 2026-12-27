@@ -2,6 +2,16 @@
 
 export const N = 10;
 
+export const SHIP_TYPES = [
+  { id: 'carrier', name: 'Carrier', cls: 'LEVIATHAN-CLASS CARRIER', len: 5, weapon: 'missile', weaponName: 'VLS MISSILE SWARM' },
+  { id: 'battleship', name: 'Battleship', cls: 'DREADNOUGHT-CLASS BATTLESHIP', len: 4, weapon: 'plasma', weaponName: 'TWIN PLASMA BATTERIES' },
+  { id: 'cruiser', name: 'Cruiser', cls: 'VANGUARD-CLASS CRUISER', len: 3, weapon: 'railgun', weaponName: 'SPINAL MAGNETIC RAILGUN' },
+  { id: 'frigate', name: 'Stealth Frigate', cls: 'PHANTOM-CLASS STEALTH FRIGATE', len: 3, weapon: 'torpedo', weaponName: 'VOID TORPEDOES' },
+  { id: 'destroyer', name: 'Destroyer', cls: 'LANCER-CLASS DESTROYER', len: 2, weapon: 'laser', weaponName: 'PULSE LASER PODS' },
+];
+export const shipType = (id) => SHIP_TYPES.find((t) => t.id === id);
+export const FULL_FLEET = SHIP_TYPES.map((t) => t.id);
+
 export const MODES = [
   { id: 'tactical', name: 'TACTICAL', desc: '1 shot per turn. Each of your ships that is not destroyed gives you an ability. Abilities cost Energy.' },
   { id: 'salvo', name: 'SALVO', desc: '1 shot per turn for each of your ships that is not destroyed.' },
@@ -20,6 +30,23 @@ export const ABILITIES = [
 ];
 export const ABILITY = Object.fromEntries(ABILITIES.map((a) => [a.id, a]));
 
+// Everything about one side's fleet that a campaign upgrade, enemy trait or sector condition can change.
+export const baseMods = () => ({
+  startEnergy: ENERGY.start, maxEnergy: ENERGY.max, turnEnergy: ENERGY.perTurn, hitEnergy: ENERGY.perHit, sinkEnergy: 0,
+  costs: Object.fromEntries(ABILITIES.map((a) => [a.id, a.cost])),
+  freeScan: false, // Recon Sweep does not count as the ability for the turn
+  noScan: false, // Recon Sweep disabled
+  bigBarrage: false, // Plasma Barrage covers 3×3 instead of a plus
+  lanceSections: 1, // ship sections the lance hits before it stops
+  wideSensors: false, // torpedo sensors read 8 cells instead of 4
+  rapidCells: 2,
+  openingShots: 1, // cells fired at on the first turn
+  shield: 0, // hits blocked per battle
+  decoys: 0,
+  probes: 0, // empty cells of the other grid known at the start
+  repairEvery: 0, // turns between repairs (0 = none)
+});
+
 export const inGrid = (r, c) => r >= 0 && r < N && c >= 0 && c < N;
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
@@ -27,7 +54,16 @@ const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 export function plusCells(r, c) {
   return [[0, 0], [-1, 0], [1, 0], [0, -1], [0, 1]].map(([dr, dc]) => ({ r: r + dr, c: c + dc })).filter((p) => inGrid(p.r, p.c));
 }
-export function adjacentCells(r, c) { return plusCells(r, c).slice(1); }
+export function adjacentCells(r, c, wide = false) {
+  return wide ? blockCells(r, c).filter((p) => p.r !== r || p.c !== c) : plusCells(r, c).slice(1);
+}
+// 3×3 block centred on a cell (cells off the grid are dropped).
+export function blockCells(r, c) {
+  const out = [];
+  for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) if (inGrid(r + i, c + j)) out.push({ r: r + i, c: c + j });
+  return out;
+}
+export const barrageCells = (r, c, mods) => (mods.bigBarrage ? blockCells(r, c) : plusCells(r, c));
 
 // 3×3 area around a cell, shifted inward so it always covers 9 cells.
 export function areaOrigin(r, c) { return { r: clamp(r - 1, 0, N - 3), c: clamp(c - 1, 0, N - 3) }; }

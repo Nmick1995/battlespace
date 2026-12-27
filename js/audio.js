@@ -26,7 +26,7 @@ export class AudioEngine {
     if (this.ctx) return;
     const ctx = (this.ctx = new (window.AudioContext || window.webkitAudioContext)());
     this.master = ctx.createGain();
-    this.master.gain.value = 0.9;
+    this.master.gain.value = this.muted ? 0 : 0.9;
     const comp = ctx.createDynamicsCompressor();
     comp.threshold.value = -16; comp.knee.value = 12; comp.ratio.value = 4;
     comp.attack.value = 0.004; comp.release.value = 0.3;
@@ -431,6 +431,15 @@ export class AudioEngine {
         this.noiseBurst(t, 0.9, 'bandpass', 500, 3500, 0.08, 5, 0.9); break;
       case 'ping': this.tone(t, 0.35, 'sine', 1760, 1760, 0.09, 0.9, 0.005); this.tone(t, 0.2, 'triangle', 2640, 2640, 0.03, 0.9); break;
       case 'select': this.tone(t, 0.1, 'triangle', 700, 1100, 0.09, 0.3); this.tone(t + 0.06, 0.14, 'sine', 1650, 1650, 0.06, 0.4); break;
+      case 'shieldhit': // shot absorbed by a shield
+        this.tone(t, 0.5, 'sine', 340, 1500, 0.16, 0.8, 0.01);
+        this.tone(t, 0.7, 'triangle', 1500, 420, 0.08, 0.9, 0.01);
+        this.noiseBurst(t, 0.35, 'bandpass', 5200, 1400, 0.16, 5, 0.8); break;
+      case 'repair':
+        for (let i = 0; i < 3; i++) this.tone(t + i * 0.11, 0.22, 'triangle', 520 * Math.pow(1.26, i), 520 * Math.pow(1.26, i), 0.08, 0.5);
+        this.noiseBurst(t, 0.4, 'highpass', 4000, 7000, 0.05, 2, 0.5); break;
+      case 'upgrade':
+        [0, 4, 7, 12].forEach((n, i) => this.tone(t + i * 0.07, 0.5, 'triangle', mtof(64 + n), mtof(64 + n), 0.09, 0.8, 0.01)); break;
       case 'lock': this.tone(t, 0.07, 'square', 1300, 1300, 0.05, 0.2); break;
       case 'incoming': this.tone(t, 1.2, 'sawtooth', 1800, 150, 0.06, 0.6, 0.3); this.noiseBurst(t, 1.2, 'bandpass', 3000, 300, 0.15, 2, 0.6); break;
     }

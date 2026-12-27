@@ -18,7 +18,7 @@ A cinematic 3D take on Battleship for the browser, with procedural starships, pe
 
 ## About
 
-Two fleets hold position above a ringed gas giant, each hidden from the other behind cloaking fields. You get one salvo per turn. Every shot you fire becomes a short cinematic: the camera drops in beside one of your ships, its turrets swing toward the target, and the camera rides the salvo across the gap. If you hit, you see an explosion and nothing else, because the enemy hull stays cloaked. If you miss, the round fades out in a soft ripple.
+Two fleets hold position above a ringed gas giant, each hidden from the other behind cloaking fields. You get one salvo per turn. Shots play out as short cinematics: the camera drops in beside one of your ships, its turrets swing toward the target, and the camera rides the salvo across the gap. If you hit, you see an explosion and nothing else, because the enemy hull stays cloaked. If you miss, the round fades out in a soft ripple.
 
 Once every section of a ship has been hit, its cloak fails. The camera circles the hull while the damage from earlier hits glows through the plating, secondary explosions run along the ship, and the reactor goes up and breaks the ship into burning pieces. Your own ships get the same treatment.
 
@@ -36,11 +36,13 @@ The rules are the classic ones. The rest is space opera.
   | Phantom Stealth Frigate | 3 | Void torpedoes | Spiraling violet torpedoes |
   | Lancer Destroyer | 2 | Pulse lasers | Quick green bursts from pods on the wingtips |
 
+- **A campaign.** Six missions against stronger and stronger fleets. Choose a standard or a hard mission, then pick upgrades after each win. Sectors such as asteroid fields and nebulae change the rules.
 - **Three battle modes.** Tactical gives every ship an ability that costs Energy. Salvo gives you one shot per surviving ship each turn. Classic is one shot per turn with no abilities.
 - **Ship abilities.** Recon Sweep, Plasma Barrage, Railgun Lance, Void Torpedo and Rapid Fire. You lose an ability when its ship is destroyed, and the enemy uses the same abilities against you.
 - **A service record.** Wins, best scores, win streaks and your rank are saved in your browser, along with your settings.
 - **Damage by section.** Every grid cell a ship covers is its own section. A hit section chars and glows with molten cracks, catches fire and smokes, sparks, loses its lights, engines and turrets, and sheds loose parts.
-- **Cinematics for everything.** Firing shots, chase cams, impact cuts, incoming-fire warnings and ship destruction, all with letterboxing, film grain, chromatic aberration, slow motion and screen shake. Hold `Space` to fast-forward.
+- **Cinematics.** Firing shots, chase cams, impact cuts, incoming-fire warnings and ship destruction, all with letterboxing, film grain, chromatic aberration, slow motion and screen shake. By default they play for destroyed ships and for the first use of each attack in a battle, and other shots are quick. Set them to All or Off in Settings, or hold `Space` to fast-forward.
+- **A map of your own grid.** While you target the enemy, a small map shows your ships, their damage and every enemy shot.
 - **Nothing gives away enemy positions.** Enemy ships stay invisible until they sink. Enemy fire comes from off-screen, so it never reveals where their fleet is.
 - **An original generated soundtrack.** Menu music is Gregorian-style chant with an organum choir, full choir chords, taiko drums and string ostinatos. In-game music is a quieter, tense ambient version. Every sound effect is synthesized live with the Web Audio API.
 - **Three AI threat levels.** Cadet, Commander and Admiral. Admiral scores every legal placement of your remaining ships and fires at the most likely cell. All three use abilities in Tactical mode and fire full salvos in Salvo mode.
@@ -50,6 +52,10 @@ The rules are the classic ones. The rest is space opera.
 ## Gallery
 
 <table>
+<tr>
+<td width="50%"><img src="docs/screenshots/campaign.jpg" alt="Campaign mission choice"><br><sub><b>Campaign</b>: choose a standard or a hard mission</sub></td>
+<td width="50%"><img src="docs/screenshots/asteroid-field.jpg" alt="Battle in an asteroid field"><br><sub><b>Asteroid Field</b>: aiming an upgraded Plasma Barrage around the asteroids</sub></td>
+</tr>
 <tr>
 <td width="50%"><img src="docs/screenshots/dreadnought.jpg" alt="Dreadnought turrets"><br><sub><b>Main menu</b>: the camera flies past the fleet in formation</sub></td>
 <td width="50%"><img src="docs/screenshots/fleet-deployed.jpg" alt="Fleet deployed"><br><sub><b>Deployment</b>: your fleet on the holographic grid</sub></td>
@@ -136,24 +142,68 @@ You start with 1 Energy. You gain 1 at the start of each of your turns and 1 for
 | `4` | Void Torpedo | Stealth Frigate | 3 | Fires at 1 cell. On a hit, the 4 adjacent cells are revealed as ship or empty. |
 | `5` | Rapid Fire | Destroyer | 2 | Fires at 2 cells of your choice. |
 
+### Campaign
+
+A campaign is six missions in Tactical mode. The threat level you set on the main menu decides the enemy AI in each mission. Your progress is saved after each battle.
+
+- **Missions.** Before missions 1 to 5 you choose between a standard and a hard mission. A hard mission has a better enemy AI and 1 more enemy trait, or 2 more traits if the AI is already Admiral. Mission 6 is a single battle against Grand Admiral Xel, who has the Shielded and Escort traits.
+- **Upgrades.** A standard mission gives 1 upgrade and a hard mission gives 2. You choose each one from 3 options. Upgrades last for the whole campaign.
+- **Reserve fleets.** You start with 2. Losing a battle uses 1, and you try the mission again with two new options. The campaign ends if you lose with none left. If you leave a battle before it ends, you can start it again without losing a reserve fleet.
+
+| Upgrade | Effect |
+|---|---|
+| Reactor Boost (2 levels) | Start each battle with +2 Energy per level. |
+| Shot Recycler | Each hit gives 1 extra Energy. |
+| Salvage Crew | +3 Energy when you destroy a ship. |
+| Deflector Shield (2 levels) | The first 2 enemy hits per level are blocked in each battle. |
+| Decoy Buoys | 2 decoys are placed on empty cells of your grid. The enemy reads them as ship sections. |
+| Sensor Probes (2 levels) | 8 empty cells per level are revealed on the enemy grid at the start of each battle. |
+| Opening Salvo | Fire 4 shots instead of 1 on your first turn. |
+| Repair Drones | Every 5 turns, 1 hit section is repaired on a ship that is not destroyed. |
+| Recon Sweep II | Costs 2 Energy and does not count toward your 1 ability per turn. |
+| Plasma Barrage II | Hits a 3×3 area (9 cells). |
+| Railgun Lance II | Costs 4 Energy and stops at the second ship section. |
+| Void Torpedo II | Costs 2 Energy. On a hit, all 8 surrounding cells are revealed. |
+| Rapid Fire II | Hits 3 cells. |
+| Reserve Fleet | +1 reserve fleet. |
+
+| Sector | Effect on both fleets |
+|---|---|
+| Open Space | No special conditions. |
+| Asteroid Field | 10 cells on each grid hold asteroids. Ships cannot be placed there and shots cannot target them. |
+| Nebula | Recon Sweep is disabled. |
+| Ion Storm | No Energy at the start of a turn. Hits give 1 extra Energy. |
+| Solar Flare | Start with 4 more Energy. |
+
+| Enemy trait | Effect |
+|---|---|
+| Shielded | Your first 2 hits on the fleet are blocked. |
+| Shot Recyclers | The enemy gets 1 extra Energy from each hit. |
+| Veteran Gunners | Enemy Rapid Fire hits 3 cells. |
+| Siege Batteries | Enemy Plasma Barrage hits a 3×3 area (9 cells). |
+| Forward Scouts | The enemy starts with 10 empty cells on your grid already revealed. |
+| Escort | The enemy has 1 extra Destroyer. |
+
 ### Score and rank
 
-A win scores 100 for each of your ship sections that is still intact, 20 for each point of accuracy, and 25 for each turn under 60. A loss scores 30 for each enemy section you hit. Commander multiplies the score by 1.5 and Admiral by 2. Each win also earns rank points: 1 on Cadet, 2 on Commander, 3 on Admiral. Your record is stored in your browser only. You can reset it from **Service Record** on the main menu.
+A win scores 100 for each of your ship sections that is still intact, 20 for each point of accuracy, and 25 for each turn under 60. A loss scores 30 for each enemy section you hit. Commander multiplies the score by 1.5 and Admiral by 2. Each win also earns rank points: 1 on Cadet, 2 on Commander, 3 on Admiral. A campaign score is the total of the scores from its battles, won or lost. Completing the campaign adds 2,000, plus 1,000 for each reserve fleet you have left, and earns 3 times the rank points of a win. Your record is stored in your browser only. You can reset it from **Service Record** on the main menu.
 
 ### Controls
 
 | Action | Input |
 |---|---|
 | Place ship | Left click |
+| Move a placed ship (after all ships are placed) | Left click the ship |
 | Rotate ship | `R`, right click, or the **ROTATE** button |
 | Fire | Left click on the hostile grid |
 | Select an ability (Tactical) | `1`–`5`, or click it in the bar at the bottom |
 | Cancel an ability or clear selected cells | `Esc` |
 | Change Railgun Lance direction | `R`, right click, or the **ROTATE** button |
 | Fire selected cells (Salvo, Rapid Fire) | `Enter`, `F`, or the **FIRE** button |
-| Toggle fleet / target view | `V` |
+| Toggle fleet / target view | `V`, the **VIEW** button, or click the map |
 | Fast-forward a cinematic | Hold `Space` |
 | Mute | `M` |
+| Change sound, cinematics and graphics | **SETTINGS** button, or **SETTINGS** on the main menu |
 | Touch screens | Tap a cell to preview, tap it again to place, fire or select it. Use the **ROTATE** and **FIRE** buttons. |
 
 ### Threat levels
@@ -178,9 +228,12 @@ Everything you see and hear is generated at runtime. The repository contains no 
 | [`js/world.js`](js/world.js) | Renderer, bloom and film post-processing, nebula shader, planet, asteroids, holographic grids and the camera rig |
 | [`js/audio.js`](js/audio.js) | Web Audio soundtrack (formant-filtered choir, taiko, strings, brass) and all sound effects |
 | [`js/ai.js`](js/ai.js) | The three opponent AIs, including ability and salvo targeting |
-| [`js/rules.js`](js/rules.js) | Battle modes, ability definitions, cell patterns, scoring and ranks |
-| [`js/store.js`](js/store.js) | Saved settings and service record (`localStorage`) |
+| [`js/rules.js`](js/rules.js) | Ship classes, battle modes, ability definitions, cell patterns, scoring and ranks |
+| [`js/battle.js`](js/battle.js) | Board state and hit resolution: shields, decoys, asteroids and repairs |
+| [`js/campaign.js`](js/campaign.js) | Campaign missions, upgrades, enemy traits and sectors |
+| [`js/store.js`](js/store.js) | Saved settings, campaign and service record (`localStorage`) |
 | [`js/core.js`](js/core.js) | Game-time tween/sequence engine, which is what lets cinematics fast-forward |
+| [`test/`](test) | Rules tests and a balance simulator that plays full campaigns without graphics |
 
 Some implementation details:
 
@@ -191,7 +244,19 @@ Some implementation details:
 
 Built with [Three.js](https://threejs.org/) and plain ES modules. There's no build step.
 
+`npm test` runs the rules tests. `npm run sim` plays thousands of battles between AI players and prints win rates for each threat level, upgrade, trait and sector. It takes about a minute.
+
 ## Patch notes
+
+**2026-12-26**
+- Added a campaign: 6 missions, 14 upgrades, 6 enemy traits, 5 sectors and reserve fleets. Progress is saved between visits.
+- Made turns faster. A turn with quick shots takes about 4 seconds of animation instead of 12 or more. Full cinematics now play for destroyed ships and the first use of each attack in a battle. Set Cinematics to All in Settings to see them for every shot.
+- Added a map of the grid that is not on screen.
+- Added settings during a battle for sound, cinematics (All, Key moments, Off) and graphics (Low, Standard, High). Mute is now saved.
+- Added layouts for laptops, tablets and phones, including phones held sideways. The grid is no longer covered by the panels or the ability bar, and it is framed again when the window size changes.
+- You can click a placed ship to move it before the battle starts.
+- Fixed the black oval around your ships that the 2026-10-07 update did not fully fix. It appeared when the exact middle section of a Carrier, Cruiser or Stealth Frigate was hit.
+- Fixed a memory leak: parts blown off damaged ships were not freed.
 
 **2026-11-23**
 - Added battle modes: Tactical (new default), Salvo and Classic.

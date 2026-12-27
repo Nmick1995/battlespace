@@ -6,8 +6,10 @@ import { Ship, SHIP_TYPES, CELL, HOVER } from './ships.js';
 import { AI } from './ai.js';
 import { AudioEngine } from './audio.js';
 import { clock, tween, wait, updateTasks, ease, lerp, rand, pick } from './core.js';
-import { MODES, ENERGY, ABILITIES, ABILITY, DIRS, plusCells, adjacentCells, areaOrigin, areaCells, lineCells, battleScore } from './rules.js';
-import { save, persist, recordBattle, currentRank, rankPoints, totals, resetRecord } from './store.js';
+import { MODES, ENERGY, ABILITIES, ABILITY, DIRS, FULL_FLEET, shipType, baseMods, barrageCells, adjacentCells, areaOrigin, areaCells, lineCells, battleScore } from './rules.js';
+import { SHOT, at, newBoard, aliveShips, fleetDead, isOpen, freeCells, isContact, fits, randomSpot, addRocks, addDecoys, emptyCells, pickCells, resolveAttack, repairSection } from './battle.js';
+import { STAGES, UPGRADE, TRAIT, SECTOR, newRun, battleSetup, finishBattle, chooseUpgrade, upgradeText } from './campaign.js';
+import { save, persist, recordBattle, recordCampaign, currentRank, rankPoints, totals, resetRecord } from './store.js';
 
 const $ = (id) => document.getElementById(id);
 const V = (x = 0, y = 0, z = 0) => new THREE.Vector3(x, y, z);
@@ -25,7 +27,7 @@ const SET = save.settings;
 if (typeof SET.music === 'number') audio.musicVol = SET.music;
 if (typeof SET.sfx === 'number') audio.sfxVol = SET.sfx;
 function saveSettings() {
-  Object.assign(SET, { music: audio.musicVol, sfx: audio.sfxVol, quick: S.quick, difficulty: S.difficulty, mode: S.mode });
+  Object.assign(SET, { music: audio.musicVol, sfx: audio.sfxVol, muted: audio.muted, cinematics: S.cinematics, graphics: S.graphics, difficulty: S.difficulty, mode: S.mode });
   persist();
 }
 world.onResize = (h) => fx.setScale(h);
@@ -57,7 +59,12 @@ const S = {
   state: 'splash', // splash | menu | placing | player | busy | over
   difficulty: 'commander',
   mode: 'tactical', // tactical | salvo | classic
-  quick: false,
+  cinematics: 'key', // all | key (first use of each attack, destroyed ships) | off
+  graphics: 'standard', // low | standard | high
+  seen: new Set(), // attacks already shown as a full cinematic this battle
+  run: save.run && save.run.v === 1 ? save.run : null, // campaign in progress
+  setup: null, // campaign mission being fought (null in a quick battle)
+  mods: { player: baseMods(), enemy: baseMods() },
   battle: false, // true from ENGAGE until the battle ends
   energy: { player: 0, enemy: 0 },
   sel: { ability: null, dir: 0, queue: [] }, // current targeting choice
@@ -76,10 +83,15 @@ const S = {
 const DIFFS = ['cadet', 'commander', 'admiral'];
 if (DIFFS.includes(SET.difficulty)) S.difficulty = SET.difficulty;
 if (MODES.some((m) => m.id === SET.mode)) S.mode = SET.mode;
-S.quick = !!SET.quick;
-const modeName = () => MODES.find((m) => m.id === S.mode).name;
-
-function newBoard() { return { ships: [], occ: new Array(100).fill(-1), shots: new Array(100).fill(0) }; }
+if (['all', 'key', 'off'].includes(SET.cinematics)) S.cinematics = SET.cinematics;
+if (['low', 'standard', 'high'].includes(SET.graphics)) S.graphics = SET.graphics;
+if (S.graphics !== 'standard') world.setQuality(S.graphics);
+if (SET.muted) audio.toggleMute();
+// Rules in force for this battle: campaign missions always use Tactical rules.
+const mode = () => (S.setup ? 'tactical' : S.mode);
+const modeName = () => (S.setup ? 'CAMPAIGN' : MODES.find((m) => m.id === S.mode).name);
+const threat = () => (S.setup ? S.setup.mission.level : S.difficulty);
+const fast = () => S.cinematics !== 'all';
 
 // ------------------------------------------------------------------ menu fleet (background of the main menu)
 function buildParade() {
@@ -136,13 +148,22 @@ function menuDust() {
 }
 
 // ------------------------------------------------------------------ views
-function fit() { return Math.max(1, 1.45 / (innerWidth / innerHeight)); }
+// Phones held sideways show the ability bar as a column on the right (same query in style.css).
+const SIDE_BAR = matchMedia('(max-height: 480px) and (min-width: 560px)');
+// Smallest zoom-out that keeps the grid and its labels between the side panels.
+function fit() {
+  const side = SIDE_BAR.matches;
+  const width = (el) => (el.offsetParent !== null && (side || innerWidth > 900) ? el.offsetWidth + 18 : 0);
+  const left = width($('fleetPanel')), right = Math.max(width($(side ? 'tactical' : 'enemyPanel')), width($('placement')));
+  const avail = Math.max(240, innerWidth - 2 * Math.max(left, right));
+  return Math.max(1, (46 * innerHeight / (0.9326 * avail) + 13.2) / 55);
+}
 function viewFor(which) {
   const g = which === 'fleet' ? playerGrid : enemyGrid;
   // with the tactical bar on screen, pull back and aim lower so the bar does not cover the bottom rows
   // (on narrow windows the bar sits higher, above the log, so it needs more room)
-  const bar = S.battle && S.mode !== 'classic' ? (innerWidth <= 1340 ? 2 : 1) : 0, k = fit() * [1, 1.1, 1.2][bar];
-  return { pos: g.center.clone().add(V(0, 44 * k, 33 * k)), look: g.center.clone().add(V(0, 0, [-1.5, 5, 9][bar])), fov: 50 };
+  const bar = S.battle && mode() !== 'classic' && !SIDE_BAR.matches ? (innerWidth <= 1520 ? 2 : 1) : 0, k = fit() * [1, 1.1, 1.2][bar];
+  return { pos: g.center.clone().add(V(0, 44 * k, 33 * k)), look: g.center.clone().add(V(0, 0, SIDE_BAR.matches ? 1.5 : [-1.5, 5, 9][bar])), fov: 50 };
 }
 // Every camera move takes ownership of the rig; older moves still running become no-ops.
 rig.token = 0;
@@ -154,6 +175,7 @@ function camTween(dur, fn, e = ease.inOut) {
 function camFollow(f) { ++rig.token; rig.follow = f; }
 function goView(which, dur = 1.4) {
   S.view = which;
+  drawMap();
   const v = viewFor(which);
   const p0 = rig.pos.clone(), l0 = rig.look.clone(), f0 = rig.fov;
   return camTween(dur, (k) => { rig.pos.lerpVectors(p0, v.pos, k); rig.look.lerpVectors(l0, v.look, k); rig.fov = lerp(f0, v.fov, k); });
@@ -176,6 +198,7 @@ function caption(small, big, enemy = false) {
 }
 function announce(text, cls) {
   const a = $('annText');
+  $('announce').classList.toggle('small', !S.cine); // outside cinematics, keep clear of the grid
   a.className = 'ann-text'; a.textContent = text; void a.offsetWidth;
   a.classList.add(cls, 'go');
 }
@@ -188,69 +211,135 @@ function renderPanels() {
   const row = (s, known) => {
     const sunk = s.hits.size === s.len;
     const pips = Array.from({ length: s.len }, (_, i) => `<span class="${known ? (s.hits.has(i) ? 'hit' : '') : sunk ? 'hit' : 'unk'}"></span>`).join('');
-    return `<div class="ship-row ${sunk ? 'sunk' : ''}"><div><span class="nm">${known || sunk ? s.name : 'UNKNOWN CONTACT'}</span><span class="cls">${s.type.cls.split(' ')[0]} · ${s.type.name.toUpperCase()}</span></div><div class="pips">${pips}</div></div>`;
+    return `<div class="ship-row ${sunk ? 'sunk' : ''}"><div><span class="nm">${s.type.name}</span>${known || sunk ? `<span class="cls">${s.name}</span>` : ''}</div><div class="pips">${pips}</div></div>`;
   };
   $('fleetList').innerHTML = S.player.ships.map((s) => row(s, true)).join('');
   $('enemyList').innerHTML = S.enemy.ships.map((s) => row(s, false)).join('');
-  const st = S.stats;
-  const energy = S.mode === 'tactical' ? `<span>ENEMY ENERGY</span><b>${S.energy.enemy}/${ENERGY.max}</b>` : '';
-  $('stats').innerHTML = `<span>SHOTS</span><b>${st.shots}</b><span>HITS</span><b>${st.hits}</b><span>ACCURACY</span><b>${st.shots ? Math.round((st.hits / st.shots) * 100) : 0}%</b>${energy}<span>MODE</span><b>${modeName()}</b><span>THREAT</span><b>${S.difficulty.toUpperCase()}</b>`;
+  const st = S.stats, m = S.mods.enemy;
+  const energy = mode() === 'tactical' ? `<span>ENEMY ENERGY</span><b>${S.energy.enemy}/${m.maxEnergy}</b>` : '';
+  const shield = (b) => (b.shield ? `<b title="Hits that will still be blocked">SHIELD ${b.shield}</b>` : '');
+  $('fleetHead').innerHTML = `YOUR FLEET${S.battle ? shield(S.player) : ''}`;
+  $('enemyHead').innerHTML = `HOSTILE FLEET${S.battle ? shield(S.enemy) : ''}`;
+  const where = S.setup ? `<span>MISSION</span><b>${S.run.stage + 1}/${STAGES}</b>` : `<span>MODE</span><b>${modeName()}</b>`;
+  $('stats').innerHTML = `<span>TURN</span><b>${st.turns}</b><span>HITS</span><b>${st.hits}/${st.shots}</b><span>ACCURACY</span><b>${st.shots ? Math.round((st.hits / st.shots) * 100) : 0}%</b>${energy}${where}<span>THREAT</span><b>${threat().toUpperCase()}</b>`;
+  const effects = S.setup ? [S.setup.sector, ...S.setup.mission.traits.map((t) => TRAIT[t])].filter((x) => x.id !== 'clear') : [];
+  $('effects').innerHTML = effects.map((x) => `<div title="${x.desc}"><b>${x.name.toUpperCase()}</b><span>${x.desc}</span></div>`).join('');
+  drawMap();
   renderTactical();
 }
 
+// Small 2D map of the grid that is not on screen: yours while you aim, the hostile one while the enemy fires.
+const MAP_COL = { line: 'rgba(120,220,255,0.18)', ship: '#45d6ff', hit: '#ff4a5a', wreck: '#7a2a32', miss: 'rgba(150,200,225,0.55)', rock: '#6d6157', decoy: '#4fe0b0', contact: '#ffb347' };
+function drawMap() {
+  const box = $('mapBox'), show = S.battle && !!S.player && !!S.enemy;
+  box.classList.toggle('hidden', !show);
+  if (!show) return;
+  const own = S.view === 'target', b = own ? S.player : S.enemy, cv = $('map'), g = cv.getContext('2d'), u = cv.width / 10;
+  $('mapHead').textContent = own ? 'YOUR GRID' : 'HOSTILE GRID';
+  box.classList.toggle('red', !own);
+  g.clearRect(0, 0, cv.width, cv.height);
+  g.strokeStyle = MAP_COL.line; g.lineWidth = 1; g.beginPath();
+  for (let i = 0; i <= 10; i++) { const p = Math.min(cv.width - 0.5, Math.round(i * u) + 0.5); g.moveTo(p, 0); g.lineTo(p, cv.height); g.moveTo(0, p); g.lineTo(cv.width, p); }
+  g.stroke();
+  const fill = (r, c, col, pad) => { g.fillStyle = col; g.fillRect(c * u + pad, r * u + pad, u - 2 * pad, u - 2 * pad); };
+  const dot = (r, c, col, rad) => { g.fillStyle = col; g.beginPath(); g.arc((c + 0.5) * u, (r + 0.5) * u, u * rad, 0, 7); g.fill(); };
+  for (let r = 0; r < 10; r++) for (let c = 0; c < 10; c++) {
+    const k = at(r, c), v = b.shots[k], ship = b.occ[k] >= 0 ? b.ships[b.occ[k]] : null;
+    if (v === SHOT.ROCK) dot(r, c, MAP_COL.rock, 0.36);
+    else if (v === SHOT.HIT) fill(r, c, ship.hits.size === ship.len ? MAP_COL.wreck : MAP_COL.hit, u * 0.12);
+    else if (own && ship) fill(r, c, MAP_COL.ship, u * 0.12);
+    else if (own && b.decoys.has(k)) dot(r, c, MAP_COL.decoy, 0.28);
+    else if (v === SHOT.MISS || v === SHOT.CLEAR) dot(r, c, MAP_COL.miss, 0.13);
+    else if (!own && enemyGrid.markerAt(r, c, 'contact')) dot(r, c, MAP_COL.contact, 0.28);
+  }
+}
+
+// ------------------------------------------------------------------ dialogs
+function closeModal() { $('modal').classList.remove('show'); $('modalBody').innerHTML = ''; }
+function openSettings() { renderPanel($('modalBody'), 'settings'); $('modalButtons').innerHTML = '<button class="hbtn" data-m="0">CLOSE</button>'; $('modal').classList.add('show'); S.modalDone = null; }
+// Yes/no question in the game's own dialog.
+function ask(text, yes) {
+  return new Promise((done) => {
+    $('modalBody').innerHTML = `<div class="box"><p>${text}</p></div>`;
+    $('modalButtons').innerHTML = `<button class="hbtn" data-m="0">CANCEL</button><button class="hbtn fire" data-m="1">${yes}</button>`;
+    $('modal').classList.add('show');
+    S.modalDone = done;
+  });
+}
+function answerModal(v) { const f = S.modalDone; S.modalDone = null; closeModal(); if (f) f(v); }
+$('modal').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-m]');
+  if (b) { audio.sfx('click'); answerModal(b.dataset.m === '1'); } else if (e.target === $('modal')) answerModal(false);
+});
+
 // ------------------------------------------------------------------ menu
+const option = (key, cur, list) => `<span class="opt">${list.map(([v, l]) => `<button data-set="${key}" data-v="${v}" class="${v === cur ? 'on' : ''}">${l}</button>`).join('')}</span>`;
+const CINE_HELP = { all: 'Every shot is shown as a full cinematic.', key: 'Full cinematics for destroyed ships and the first use of each attack in a battle. Other shots are quick.', off: 'All shots are quick. No cinematics.' };
+const GFX_HELP = { low: '75% resolution, no shadows.', standard: 'Standard resolution with shadows.', high: 'Full display resolution with shadows.' };
 const PANELS = {
-  settings: () => `<div class="box"><h3>SYSTEMS</h3>
+  settings: () => `<div class="box"><h3>SETTINGS</h3>
     <label>MUSIC <input type="range" min="0" max="1" step="0.05" value="${audio.musicVol}" id="volMusic"></label>
     <label>EFFECTS <input type="range" min="0" max="1" step="0.05" value="${audio.sfxVol}" id="volSfx"></label>
-    <label>CINEMATICS <span class="opt"><button data-q="0" class="${S.quick ? '' : 'on'}">FULL</button><button data-q="1" class="${S.quick ? 'on' : ''}">QUICK</button></span></label>
-    <p style="margin-top:12px;font-size:14px;color:#7fa3b8">Hold SPACE during any cinematic to fast-forward.</p></div>`,
+    <label>SOUND ${option('muted', audio.muted ? 'off' : 'on', [['on', 'ON'], ['off', 'OFF']])}</label>
+    <label>CINEMATICS ${option('cinematics', S.cinematics, [['all', 'ALL'], ['key', 'KEY MOMENTS'], ['off', 'OFF']])}</label>
+    <p class="fine">${CINE_HELP[S.cinematics]} Hold Space to fast-forward.</p>
+    <label>GRAPHICS ${option('graphics', S.graphics, [['low', 'LOW'], ['standard', 'STANDARD'], ['high', 'HIGH']])}</label>
+    <p class="fine">${GFX_HELP[S.graphics]}</p></div>`,
   briefing: () => `<div class="box"><h3>BRIEFING</h3>
     <p>Each side places 5 ships on a 10×10 grid, horizontally or vertically. Ships cannot overlap. Enemy ships stay hidden until they are destroyed.</p>
     <ul><li><b>Carrier</b> · 5 sections</li><li><b>Battleship</b> · 4 sections</li><li><b>Cruiser</b> · 3 sections</li><li><b>Stealth Frigate</b> · 3 sections</li><li><b>Destroyer</b> · 2 sections</li></ul>
     <p style="margin-top:8px">Players take turns firing at cells on the other grid. Each shot is reported as a hit or a miss. A ship is destroyed when every section is hit. Destroy all 5 enemy ships to win.</p>
-    <p>BATTLE MODE sets how many shots you get per turn and whether ship abilities are available.</p></div>`,
+    <p><b class="amber">Campaign</b>: 6 battles in a row against stronger fleets. Choose an upgrade after each win. A lost battle uses a reserve fleet. With none left, the campaign ends.</p>
+    <p><b class="amber">Quick battle</b>: a single battle. Battle mode sets how many shots you get per turn and whether ship abilities are available.</p></div>`,
   mode: () => `<div class="box"><h3>BATTLE MODE</h3><ul>
     ${MODES.map((m) => `<li class="${m.id === S.mode ? 'sel' : ''}"><b>${m.name}</b> · ${m.desc}</li>`).join('')}</ul>
     <h3 style="margin-top:14px">TACTICAL ABILITIES</h3>
     <p>You start with ${ENERGY.start} Energy. +${ENERGY.perTurn} at the start of each of your turns, +${ENERGY.perHit} for each hit. Maximum ${ENERGY.max}. 1 ability per turn. An ability is lost when its ship is destroyed. The enemy has the same abilities.</p>
-    <ul class="abl">${ABILITIES.map((a) => `<li><b>${a.name}</b> · ${SHIP_TYPES.find((t) => t.id === a.ship).name} · ${a.cost} Energy<br>${a.desc}</li>`).join('')}</ul></div>`,
+    <ul class="abl">${ABILITIES.map((a) => `<li><b>${a.name}</b> · ${shipType(a.ship).name} · ${a.cost} Energy<br>${a.desc}</li>`).join('')}</ul></div>`,
   record: () => {
     const rank = currentRank(), pts = rankPoints(), t = totals();
     const rows = [];
-    for (const m of MODES) for (const d of DIFFS) {
+    for (const m of [{ id: 'campaign', name: 'CAMPAIGN' }, ...MODES]) for (const d of DIFFS) {
       const e = save.record[`${m.id}:${d}`];
       if (e && e.played) rows.push(`<tr><td>${m.name} · ${d.toUpperCase()}</td><td>${e.wins}/${e.played}</td><td>${e.bestScore.toLocaleString()}</td><td>${e.bestStreak}</td><td>${e.fewestShots || '–'}</td></tr>`);
     }
     return `<div class="box"><h3>SERVICE RECORD</h3>
     <p>Rank: <b class="amber">${rank.name.toUpperCase()}</b> · ${plural(pts, 'rank point')}${rank.next ? ` · ${rank.next.at - pts} more for ${rank.next.name}` : ''}</p>
-    <p>Battles: ${t.played} · Wins: ${t.wins}</p>
+    <p>Battles: ${t.played} · Wins: ${t.wins} · Campaigns completed: ${t.campaigns}${t.campaignBest ? ` · Best campaign score: ${t.campaignBest.toLocaleString()}` : ''}</p>
     ${rows.length ? `<table class="rec"><tr><th>MODE · THREAT</th><th>WINS</th><th>BEST SCORE</th><th>BEST STREAK</th><th>FEWEST SHOTS</th></tr>${rows.join('')}</table>` : '<p>No battles finished yet.</p>'}
-    <p class="fine">Rank points per win: Cadet 1, Commander 2, Admiral 3.<br>Win score: 100 per intact section you keep + 20 per accuracy point + 25 per turn under 60. Loss score: 30 per enemy section hit. Commander ×1.5, Admiral ×2.</p>
+    <p class="fine">Rank points per win: Cadet 1, Commander 2, Admiral 3. Completing a campaign gives 3 times as many.<br>Win score: 100 per intact section you keep + 20 per accuracy point + 25 per turn under 60. Loss score: 30 per enemy section hit. Commander ×1.5, Admiral ×2.</p>
     ${t.played ? '<span class="opt"><button id="btnResetRecord">RESET RECORD</button></span>' : ''}</div>`;
   },
   difficulty: () => `<div class="box"><h3>THREAT LEVEL</h3><ul>
     <li><b>CADET</b> — undisciplined fire, follows up on hits.</li>
     <li><b>COMMANDER</b> — methodical hunt &amp; target doctrine.</li>
-    <li><b>ADMIRAL</b> — probabilistic fleet analysis. Merciless.</li></ul></div>`,
+    <li><b>ADMIRAL</b> — probabilistic fleet analysis. Merciless.</li></ul>
+    <p class="fine">In a campaign, the threat level is set when the campaign starts and decides the enemy AI in each mission.</p></div>`,
 };
-function showPanel(name) {
-  const p = $('menuPanel');
-  p.innerHTML = PANELS[name]();
+function renderPanel(el, name) {
+  el.innerHTML = PANELS[name]();
   if (name === 'settings') {
     $('volMusic').oninput = (e) => audio.setMusicVolume(+e.target.value);
     $('volMusic').onchange = saveSettings;
     $('volSfx').oninput = (e) => { audio.setSfxVolume(+e.target.value); };
     $('volSfx').onchange = () => { audio.sfx('laser'); saveSettings(); };
-    p.querySelectorAll('[data-q]').forEach((b) => (b.onclick = () => { S.quick = b.dataset.q === '1'; saveSettings(); showPanel('settings'); audio.sfx('click'); }));
+    el.querySelectorAll('[data-set]').forEach((b) => (b.onclick = () => {
+      const { set: key, v } = b.dataset;
+      if (key === 'muted') { if (audio.muted !== (v === 'off')) audio.toggleMute(); }
+      else S[key] = v;
+      if (key === 'graphics') world.setQuality(v);
+      saveSettings(); renderPanel(el, 'settings'); audio.sfx('click');
+    }));
   }
   if (name === 'record' && $('btnResetRecord')) {
-    $('btnResetRecord').onclick = () => {
-      if (!confirm('Delete your service record? This resets your rank and all best scores.')) return;
-      resetRecord(); audio.sfx('click'); showPanel('record'); renderRank();
+    $('btnResetRecord').onclick = async () => {
+      audio.sfx('click');
+      if (!(await ask('Delete your service record? This resets your rank and all best scores.', 'DELETE RECORD'))) return;
+      resetRecord(); showPanel('record'); renderRank();
     };
   }
 }
+const showPanel = (name) => renderPanel($('menuPanel'), name);
 function renderRank() {
   const t = totals();
   $('rankLine').textContent = `RANK: ${currentRank().name.toUpperCase()} · ${plural(t.wins, 'WIN')}`;
@@ -262,6 +351,7 @@ $('menu').addEventListener('click', (e) => {
   if (!b) return;
   audio.sfx('click');
   const act = b.dataset.act;
+  if (act === 'campaign') openCampaign();
   if (act === 'play') startGame();
   if (act === 'difficulty') {
     S.difficulty = DIFFS[(DIFFS.indexOf(S.difficulty) + 1) % 3];
@@ -280,13 +370,20 @@ $('menu').addEventListener('click', (e) => {
   if (act === 'briefing') showPanel('briefing');
 });
 
-function showMenu() {
-  S.state = 'menu';
+// The parade of ships behind the menus.
+function showBackdrop() {
   $('hud').classList.add('hidden');
   $('gameover').classList.remove('show');
   playerGrid.group.visible = enemyGrid.group.visible = false;
   reticle.visible = false;
+  world.setSector('clear');
   setParade(true);
+}
+function showMenu() {
+  S.state = 'menu';
+  showBackdrop();
+  $('campaign').classList.remove('show');
+  $('campaignLabel').innerHTML = S.run ? `CONTINUE CAMPAIGN: <b>${Math.min(S.run.stage + 1, STAGES)}/${STAGES}</b>` : 'CAMPAIGN';
   $('diffLabel').textContent = S.difficulty.toUpperCase();
   $('modeLabel').textContent = modeName();
   renderRank();
@@ -295,6 +392,70 @@ function showMenu() {
   requestAnimationFrame(() => $('menu').classList.add('visible'));
   audio.playMusic('menu');
 }
+
+// ------------------------------------------------------------------ campaign screens
+const AI_TEXT = { cadet: 'Cadet', commander: 'Commander', admiral: 'Admiral' };
+const fleetText = (ids) => { const n = {}; for (const id of ids) n[id] = (n[id] || 0) + 1; return SHIP_TYPES.filter((t) => n[t.id]).map((t) => (n[t.id] > 1 ? `${n[t.id]} ${t.name}s` : t.name)).join(', '); };
+function saveRun() { save.run = S.run; persist(); }
+
+function openCampaign() {
+  if (!S.run) { S.run = newRun(S.difficulty); saveRun(); }
+  S.state = 'menu';
+  $('menu').classList.remove('show', 'visible');
+  showBackdrop();
+  audio.playMusic('menu');
+  renderCampaign();
+  $('campaign').classList.add('show');
+}
+function renderCampaign() {
+  const run = S.run, over = run.status === 'won' || run.status === 'lost';
+  $('campHead').textContent = over ? (run.status === 'won' ? 'CAMPAIGN COMPLETE' : 'CAMPAIGN LOST') : run.status === 'upgrade' ? 'CHOOSE AN UPGRADE' : `MISSION ${run.stage + 1} OF ${STAGES}`;
+  $('campSub').textContent = run.status === 'upgrade' ? (run.picks > 1 ? `${run.picks} upgrades left to choose. They last for the rest of the campaign.` : 'It lasts for the rest of the campaign.')
+    : run.status === 'won' ? 'You won all 6 missions.' : run.status === 'lost' ? `You lost mission ${run.stage + 1} with no reserve fleets left.`
+      : run.stage === STAGES - 1 ? 'Final mission.' : 'Choose a mission. Hard missions have a stronger enemy and give 2 upgrades.';
+  $('campTrack').innerHTML = Array.from({ length: STAGES }, (_, i) => `<span class="${i < run.stage ? 'done' : i === run.stage && !over ? 'cur' : ''}">${i + 1}</span>`).join('');
+  const owned = Object.entries(run.upgrades);
+  $('campInfo').innerHTML = `<div class="camp-stats"><div>THREAT LEVEL<b>${run.difficulty.toUpperCase()}</b></div><div>RESERVE FLEETS<b>${run.reserves}</b></div><div>SCORE<b>${run.score.toLocaleString()}</b></div></div>
+    <h3>UPGRADES</h3>${owned.length ? `<ul>${owned.map(([id, l]) => `<li><b>${UPGRADE[id].name}${UPGRADE[id].max > 1 ? ` ${l}/${UPGRADE[id].max}` : ''}</b><br>${upgradeText(id, l)}</li>`).join('')}</ul>` : '<p>None yet. Win a mission to choose one.</p>'}`;
+  let cards = '';
+  if (run.status === 'mission') cards = run.options.map((m, i) => {
+    const sec = SECTOR[m.sector], tag = run.options.length === 1 ? 'FINAL' : m.hard ? 'HARD' : 'STANDARD';
+    return `<button class="card${m.hard ? ' hard' : ''}" data-mission="${i}"><span class="tag">${tag}</span><h4>${m.name}</h4>
+      <dl><dt>ENEMY AI</dt><dd>${AI_TEXT[m.level]}</dd><dt>ENEMY FLEET</dt><dd>${m.fleet.length} ships: ${fleetText(m.fleet)}</dd>
+      <dt>SECTOR</dt><dd><b>${sec.name}</b>${sec.id === 'clear' ? '' : `<br>${sec.desc}`}</dd>
+      ${m.traits.length ? `<dt>ENEMY TRAITS</dt><dd>${m.traits.map((t) => `<b>${TRAIT[t].name}</b><br>${TRAIT[t].desc}`).join('<br>')}</dd>` : ''}
+      <dt>REWARD</dt><dd class="amber">${m.picks ? plural(m.picks, 'upgrade') : 'Campaign complete'}</dd></dl><span class="go">START MISSION</span></button>`;
+  }).join('');
+  if (run.status === 'upgrade') cards = run.offer.map((id) => {
+    const u = UPGRADE[id], l = run.upgrades[id] || 0;
+    return `<button class="card upgrade" data-upgrade="${id}"><span class="tag">${u.ship ? shipType(u.ship).name.toUpperCase() : 'FLEET'}</span><h4>${u.name}${u.max > 1 ? ` ${l + 1}/${u.max}` : ''}</h4><p>${upgradeText(id, l + 1)}${l ? ` (Now: level ${l}.)` : ''}</p><span class="go">CHOOSE</span></button>`;
+  }).join('');
+  if (over) cards = `<div class="card result"><dl><dt>MISSIONS WON</dt><dd>${run.wins} of ${STAGES}</dd><dt>BATTLES LOST</dt><dd>${run.losses}</dd><dt>UPGRADES CHOSEN</dt><dd>${owned.reduce((a, [, l]) => a + l, 0)}</dd><dt>FINAL SCORE</dt><dd class="amber">${run.score.toLocaleString()}${run.newBest ? ' · New best campaign score' : ''}</dd></dl></div>`;
+  $('campCards').innerHTML = cards;
+  $('campCards').querySelectorAll('.card').forEach((b) => b.addEventListener('mouseenter', () => audio.sfx('hover')));
+  $('btnAbandon').textContent = over ? 'NEW CAMPAIGN' : 'ABANDON CAMPAIGN';
+}
+$('campCards').addEventListener('click', (e) => {
+  const b = e.target.closest('button.card');
+  if (!b || S.state !== 'menu') return;
+  if (b.dataset.upgrade) { chooseUpgrade(S.run, b.dataset.upgrade); saveRun(); audio.sfx('upgrade'); renderCampaign(); return; }
+  audio.sfx('click');
+  S.run.mission = +b.dataset.mission;
+  saveRun();
+  startGame(battleSetup(S.run));
+});
+$('btnAbandon').onclick = async () => {
+  audio.sfx('click');
+  const over = S.run.status === 'won' || S.run.status === 'lost';
+  if (over) { S.run = null; openCampaign(); return; }
+  if (!(await ask('Abandon this campaign? Your upgrades and campaign score will be lost.', 'ABANDON CAMPAIGN'))) return;
+  S.run = null; saveRun(); showMenu();
+};
+$('btnCampMenu').onclick = () => {
+  audio.sfx('click');
+  if (S.run.status === 'won' || S.run.status === 'lost') { S.run = null; saveRun(); }
+  showMenu();
+};
 
 // ------------------------------------------------------------------ game setup
 function cleanupGame() {
@@ -311,6 +472,11 @@ function cleanupGame() {
   $('caption').classList.remove('show');
   S.armed = -1;
   S.battle = false;
+  S.setup = null;
+  S.mods = { player: baseMods(), enemy: baseMods() };
+  S.seen.clear();
+  $('mapBox').classList.add('hidden'); $('effects').innerHTML = '';
+  $('fleetHead').textContent = 'YOUR FLEET'; $('enemyHead').textContent = 'HOSTILE FLEET';
   S.scans = [];
   S.sel = { ability: null, dir: 0, queue: [] };
   S.abilityUsed = false;
@@ -318,21 +484,29 @@ function cleanupGame() {
   renderTactical();
 }
 
-async function startGame() {
+// setup: a campaign mission from battleSetup(), or null for a quick battle.
+async function startGame(setup = null) {
   if (S.state !== 'menu' && S.state !== 'over') return;
   S.state = 'busy';
   cleanupGame();
+  if (setup) { S.setup = setup; S.mods = { player: setup.player, enemy: setup.enemy }; }
   $('menu').classList.remove('visible');
   fade.style.opacity = 1;
   await wait(0.5);
   $('menu').classList.remove('show');
+  $('campaign').classList.remove('show');
   setParade(false);
   S.player = newBoard(); S.enemy = newBoard();
-  S.ai = new AI(S.difficulty);
+  if (setup) {
+    world.setSector(setup.mission.picks ? setup.sector.id : 'boss');
+    for (const [b, grid] of [[S.player, playerGrid], [S.enemy, enemyGrid]]) for (const p of addRocks(b, setup.rocks)) { const m = pick(world.asteroidMeshes); grid.addRock(p.r, p.c, m.geometry, m.material); }
+  }
+  S.ai = new AI(threat(), S.mods.enemy);
   S.stats = { shots: 0, hits: 0, turns: 0, enemyShots: 0, enemyHits: 0 };
-  S.energy = { player: ENERGY.start, enemy: ENERGY.start };
+  S.energy = { player: 0, enemy: 0 };
+  for (const side of ['player', 'enemy']) gainEnergy(side, S.mods[side].startEnergy);
   // hostile fleet: placed at random, cloaked
-  randomFleet(S.enemy, 'enemy');
+  randomFleet(S.enemy, 'enemy', setup ? setup.mission.fleet : FULL_FLEET);
   for (const s of S.enemy.ships) { s.root.visible = false; scene.add(s.root); }
   playerGrid.group.visible = enemyGrid.group.visible = true;
   audio.playMusic('battle');
@@ -342,7 +516,7 @@ async function startGame() {
   $('hud').classList.remove('hidden');
   $('placement').classList.remove('hidden');
   $('enemyPanel').classList.add('hidden');
-  banner('DEPLOY YOUR FLEET', 'Position all five vessels on your grid');
+  banner('DEPLOY YOUR FLEET', setup ? `Mission ${S.run.stage + 1} of ${STAGES} · ${setup.mission.name}` : 'Place all 5 ships on your grid');
   S.state = 'busy';
   audio.sfx('whoosh');
   await goView('fleet', 2.6);
@@ -357,24 +531,39 @@ function cellsFor(type, r, c, vertical, faction, flip = false) {
   }
   return cells;
 }
-function fits(board, cells) { return cells.every(({ r, c }) => r >= 0 && r < GRID && c >= 0 && c < GRID && board.occ[r * 10 + c] < 0); }
 function addShip(board, ship, cells, grid) {
   ship.place(cells, (r, c) => grid.cellToWorld(r, c));
   const idx = board.ships.length;
   board.ships.push(ship);
   for (const { r, c } of cells) board.occ[r * 10 + c] = idx;
 }
-function randomFleet(board, faction) {
+// Place the given ships at random. The board must hold no ships yet.
+function randomFleet(board, faction, ids) {
   const grid = faction === 'player' ? playerGrid : enemyGrid;
-  for (const type of SHIP_TYPES) {
-    if (board.ships.some((s) => s.type === type)) continue;
-    for (let tries = 0; tries < 500; tries++) {
-      const v = Math.random() < 0.5;
-      const r = Math.floor(Math.random() * (v ? 11 - type.len : 10)), c = Math.floor(Math.random() * (v ? 10 : 11 - type.len));
-      const cells = cellsFor(type, r, c, v, faction, faction === 'enemy' && Math.random() < 0.5);
-      if (fits(board, cells)) { const s = new Ship(type, faction, fx); addShip(board, s, cells, grid); scene.add(s.root); break; }
+  let plan = null;
+  while (!plan) { // asteroids can leave no room for the last ship: start over
+    const trial = { occ: board.occ.slice(), shots: board.shots };
+    plan = [];
+    for (const id of ids) {
+      const type = shipType(id), p = randomSpot(trial, type.len);
+      if (!p) { plan = null; break; }
+      const cells = cellsFor(type, p.r, p.c, p.vertical, faction, faction === 'enemy' && Math.random() < 0.5);
+      for (const { r, c } of cells) trial.occ[at(r, c)] = 0;
+      plan.push([type, cells]);
     }
   }
+  for (const [type, cells] of plan) {
+    const s = new Ship(type, faction, fx);
+    if (board.ships.some((o) => o.type === type)) s.name = 'Cinderfang';
+    addShip(board, s, cells, grid);
+    scene.add(s.root);
+  }
+}
+// Remove the player's ships but keep the asteroids.
+function clearFleet() {
+  for (const s of S.player.ships) s.dispose();
+  S.player.ships.length = 0;
+  S.player.occ.fill(-1);
 }
 
 // ------------------------------------------------------------------ placement
@@ -398,6 +587,7 @@ function nextPlacement() {
   updateGhost();
 }
 function renderPlaceList() {
+  $('placeHelp').innerHTML = S.place.idx < 0 ? '<b>CLICK</b> a ship on the grid to move it' : '<b>CLICK</b> place · <b>R</b> / <b>RIGHT-CLICK</b> rotate';
   $('placeList').innerHTML = SHIP_TYPES.map((t, i) => {
     const done = S.player.ships.some((s) => s.type === t);
     return `<div class="place-item ${i === S.place.idx ? 'cur' : ''} ${done ? 'done' : ''}" data-i="${i}"><span>${t.name.toUpperCase()}</span><small>${'■'.repeat(t.len)}</small></div>`;
@@ -464,15 +654,14 @@ function rotatePlacement() { S.place.vertical = !S.place.vertical; audio.sfx('ro
 $('btnRandom').onclick = () => {
   if (S.state !== 'placing') return;
   audio.sfx('click');
-  for (const s of S.player.ships) s.dispose();
-  S.player = newBoard();
-  randomFleet(S.player, 'player');
+  clearFleet();
+  randomFleet(S.player, 'player', FULL_FLEET);
   S.player.ships.forEach(materialize);
   audio.sfx('place');
   nextPlacement();
 };
 $('btnRotate').onclick = () => { if (S.state === 'placing') rotatePlacement(); };
-$('btnClear').onclick = () => { if (S.state !== 'placing') return; audio.sfx('click'); for (const s of S.player.ships) s.dispose(); S.player = newBoard(); nextPlacement(); };
+$('btnClear').onclick = () => { if (S.state !== 'placing') return; audio.sfx('click'); clearFleet(); nextPlacement(); };
 $('btnEngage').onclick = () => { if (S.state === 'placing' && S.place.idx < 0) { audio.sfx('click'); engage(); } };
 
 async function engage() {
@@ -482,123 +671,162 @@ async function engage() {
   playerGrid.setHover(null);
   renderPanels();
   S.battle = true;
-  log(`All 5 ships placed. Battle mode: ${modeName()}.`, 'you');
+  startEffects();
+  renderPanels();
+  log(S.setup ? `Mission ${S.run.stage + 1} of ${STAGES}. Sector: ${S.setup.sector.name}.` : `All 5 ships placed. Battle mode: ${modeName()}.`, 'you');
   announce('ENGAGE', 'sunk');
   audio.sfx('alarm');
   await wait(1.2);
   playerTurn();
 }
 
+// Campaign effects that apply once, when the battle starts.
+function startEffects() {
+  const { player, enemy } = S.mods;
+  S.player.shield = player.shield; S.enemy.shield = enemy.shield;
+  S.player.shots.forEach((v, k) => { if (v === SHOT.ROCK) S.ai.noteClear(Math.floor(k / 10), k % 10); });
+  for (const p of addDecoys(S.player, player.decoys)) {
+    playerGrid.addDecoy(p.r, p.c);
+    log(`Decoy placed at ${coord(p.r, p.c)}.`, 'you');
+  }
+  for (const p of emptyCells(S.player, enemy.probes)) S.ai.noteClear(p.r, p.c);
+  const seen = emptyCells(S.enemy, player.probes);
+  for (const p of seen) clearCell(p.r, p.c);
+  if (seen.length) log(`Sensor Probes: ${plural(seen.length, 'empty cell')} revealed on the hostile grid.`, 'you');
+  if (enemy.probes) log(`Forward Scouts: the enemy knows ${enemy.probes} empty cells on your grid.`);
+}
+
 // ------------------------------------------------------------------ turns
-const aliveShips = (b) => b.ships.filter((s) => s.hits.size < s.len);
-const shipById = (b, id) => b.ships.find((s) => s.type.id === id);
-const hasAbility = (b, a) => { const s = shipById(b, a.ship); return !!s && s.hits.size < s.len; };
-const unshot = (b) => ({ r, c }) => !b.shots[r * 10 + c];
-const intactAt = (b, r, c) => b.occ[r * 10 + c] >= 0 && b.shots[r * 10 + c] !== 2;
-const fleetDead = (b) => b.ships.every((s) => s.hits.size === s.len);
+const shipById = (b, id) => b.ships.find((s) => s.type.id === id && s.hits.size < s.len) || b.ships.find((s) => s.type.id === id);
+const hasAbility = (b, a) => b.ships.some((s) => s.type.id === a.ship && s.hits.size < s.len);
 const lineLabel = (line) => (line[0].r === line[1].r ? `row ${ROWS[line[0].r]}` : `column ${line[0].c + 1}`);
 const lineName = (line) => lineLabel(line).toUpperCase();
-function freeCells(b) { let n = 0; for (const v of b.shots) if (!v) n++; return n; }
-function gainEnergy(side, n) { if (S.mode === 'tactical') S.energy[side] = Math.min(ENERGY.max, S.energy[side] + n); }
+const cost = (id) => S.mods.player.costs[id];
+function gainEnergy(side, n) { if (mode() === 'tactical') S.energy[side] = Math.min(S.mods[side].maxEnergy, S.energy[side] + n); }
+
+// Ability text with campaign upgrades applied.
+function abilityDesc(a) {
+  const m = S.battle ? S.mods.player : baseMods();
+  switch (a.id) {
+    case 'scan': return a.desc + (m.freeScan ? ' Does not count toward your 1 ability per turn.' : '');
+    case 'barrage': return m.bigBarrage ? 'Fire at a 3×3 area (9 cells).' : a.desc;
+    case 'lance': return m.lanceSections > 1 ? 'Fire down a full row or column. The slug stops at the second intact ship section. Every empty cell it passes is marked as a miss.' : a.desc;
+    case 'torpedo': return m.wideSensors ? 'Fire at 1 cell. On a hit, the 8 surrounding cells are revealed as ship or empty.' : a.desc;
+    case 'rapid': return `Fire at ${m.rapidCells} cells of your choice.`;
+  }
+  return a.desc;
+}
 
 // How many cells the player picks before firing. 1 means a click fires at once.
 function queueSize() {
   if (!S.player || !S.enemy) return 1;
-  const want = S.sel.ability === 'rapid' ? 2 : S.mode === 'salvo' && !S.sel.ability ? aliveShips(S.player).length : 1;
+  const ab = S.sel.ability, m = S.mods.player;
+  const want = ab === 'rapid' ? m.rapidCells : ab ? 1 : mode() === 'salvo' ? aliveShips(S.player).length : S.stats.turns === 1 ? m.openingShots : 1;
   return Math.max(1, Math.min(want, freeCells(S.enemy)));
 }
 function turnHint() {
-  if (S.mode === 'salvo') return `Select ${plural(queueSize(), 'cell')} on the hostile grid, then press FIRE`;
-  if (S.mode === 'tactical') return 'Select a cell on the hostile grid to fire, or choose an ability';
+  const n = queueSize();
+  if (n > 1) return `Select ${plural(n, 'cell')} on the hostile grid, then press FIRE`;
+  if (mode() === 'tactical') return 'Select a cell on the hostile grid to fire, or choose an ability';
   return 'Select a cell on the hostile grid to fire';
+}
+
+// Repair Drones: swap the damaged model for a fresh one and re-apply the damage that is left.
+async function repairTurn() {
+  const x = repairSection(S.player);
+  if (!x) return;
+  const old = x.ship, s = new Ship(old.type, 'player', fx);
+  s.name = old.name; s.hits = old.hits; s.phase = old.phase;
+  s.place(old.cells, (r, c) => playerGrid.cellToWorld(r, c));
+  for (const i of s.hits) s.damage(i, { silent: true });
+  S.player.ships[S.player.ships.indexOf(old)] = s;
+  old.dispose();
+  scene.add(s.root);
+  const m = playerGrid.markerAt(x.r, x.c, 'hit');
+  if (m) playerGrid.disposeMarker(m);
+  S.ai.noteRepair(x.r, x.c);
+  playerGrid.addContact(x.r, x.c); // the enemy still knows this position
+  const p = playerGrid.cellToWorld(x.r, x.c, HOVER);
+  fx.ring(p, new THREE.Color(0.5, 3.6, 1.6), 3.4, 1, { thick: 0.07 });
+  fx.sparks(p, 24, 6, new THREE.Color(1, 4, 2), 0.7, 0.2);
+  audio.sfx('repair');
+  announce(`SECTION REPAIRED AT ${coord(x.r, x.c)}`, 'miss');
+  log(`Repair Drones: section ${coord(x.r, x.c)} of ${s.name} repaired.`, 'you');
+  renderPanels();
+  await wait(0.9);
 }
 
 async function playerTurn() {
   if (S.state === 'over') return;
+  const m = S.mods.player;
   S.stats.turns++;
-  gainEnergy('player', ENERGY.perTurn);
+  gainEnergy('player', m.turnEnergy);
   S.sel.ability = null; S.sel.queue = [];
   S.abilityUsed = false;
   banner('YOUR TURN', turnHint());
   renderPanels();
-  await goView('target', 1.5);
+  if (m.repairEvery && S.stats.turns % m.repairEvery === 0) await repairTurn();
+  await goView('target', fast() ? 0.7 : 1.5);
   if (S.state === 'over') return;
   S.state = 'player';
   renderTactical();
 }
 
-function resolve(board, r, c) {
-  const k = r * 10 + c;
-  const si = board.occ[k];
-  if (si < 0) { board.shots[k] = 1; return { hit: false }; }
-  board.shots[k] = 2;
-  const ship = board.ships[si];
-  const seg = ship.cells.findIndex((x) => x.r === r && x.c === c);
-  ship.hits.add(seg);
-  return { hit: true, ship, seg, sunk: ship.hits.size === ship.len };
-}
-
-// Resolve every cell of an attack. A lance stops at the first intact section it meets.
-function resolveAttack(board, act) {
-  const out = [];
-  if (act.type === 'lance') {
-    for (const p of act.line) {
-      if (board.shots[p.r * 10 + p.c]) continue;
-      const res = resolve(board, p.r, p.c);
-      out.push({ ...p, res });
-      if (res.hit) break;
-    }
-  } else for (const p of act.cells) out.push({ ...p, res: resolve(board, p.r, p.c) });
-  return out;
-}
-
 // Put the hit or miss marker for a resolved cell on the grid. Safe to call twice.
-function markCell(grid, r, c, hit) {
+function markCell(grid, { r, c, res }) {
   const contact = grid.markerAt(r, c, 'contact');
+  if (res.blocked) { if (!contact) grid.addContact(r, c); return; }
   if (contact) grid.disposeMarker(contact);
-  if (grid.markerAt(r, c, hit ? 'hit' : 'miss')) return;
-  if (hit) { const m = grid.addHit(r, c); if (grid === playerGrid) m.userData.fill.material.opacity = 0.25; }
+  const decoy = grid.markerAt(r, c, 'decoy');
+  if (decoy) grid.disposeMarker(decoy);
+  if (grid.markerAt(r, c, res.hit ? 'hit' : 'miss')) return;
+  if (res.hit) { const m = grid.addHit(r, c); if (grid === playerGrid) m.userData.fill.material.opacity = 0.25; }
   else grid.addMiss(r, c);
 }
 // Sensors showed this hostile cell is empty: mark it so it cannot be targeted.
 function clearCell(r, c) {
-  const k = r * 10 + c;
+  const k = at(r, c);
   if (S.enemy.shots[k]) return;
-  S.enemy.shots[k] = 3;
+  S.enemy.shots[k] = SHOT.CLEAR;
   enemyGrid.addMiss(r, c, true);
 }
 // Make sure every resolved cell shows its marker and damage even if a cinematic was cut short.
 function settle(results, onPlayer) {
   const grid = onPlayer ? playerGrid : enemyGrid;
   for (const x of results) {
-    markCell(grid, x.r, x.c, x.res.hit);
+    markCell(grid, x);
     if (x.res.hit && !x.res.ship.sunk) x.res.ship.damage(x.res.seg, { silent: !onPlayer });
   }
 }
 
 function attackLog(who, act, results) {
-  const ab = ABILITY[act.type], hits = results.filter((x) => x.res.hit).length;
+  const ab = ABILITY[act.type], n = (k) => results.filter((x) => x.res[k]).length;
+  const hits = n('hit'), blocked = n('blocked'), decoys = n('decoy'), misses = results.length - hits - blocked - decoys;
   const verb = who === 'You' ? 'fire' : 'fires';
   if (act.type === 'lance') {
-    const last = results[results.length - 1];
-    return `${who} ${verb} ${ab.name} down ${lineLabel(act.line)}: ${last && last.res.hit ? `HIT at ${coord(last.r, last.c)}` : 'no hit'}`;
+    const met = results.filter((x) => x.res.hit || x.res.blocked || x.res.decoy).map((x) => `${x.res.hit ? 'HIT' : x.res.blocked ? 'BLOCKED' : 'decoy hit'} at ${coord(x.r, x.c)}`);
+    return `${who} ${verb} ${ab.name} down ${lineLabel(act.line)}: ${met.join(', ') || 'no hit'}`;
   }
   if (results.length === 1) {
     const x = results[0];
-    const target = x.res.hit ? (who === 'You' ? 'HIT' : `HIT on ${x.res.ship.name}`) : 'miss';
+    const target = x.res.hit ? (who === 'You' ? 'HIT' : `HIT on ${x.res.ship.name}`) : x.res.blocked ? (who === 'You' ? 'BLOCKED. A ship section is there.' : `BLOCKED by ${x.res.ship.name}`) : x.res.decoy ? 'decoy hit' : 'miss';
     return `${who} ${verb} ${ab ? ab.name + ' ' : ''}at ${coord(x.r, x.c)}: ${target}`;
   }
-  const misses = results.length - hits;
-  return `${who} ${verb} ${ab ? ab.name : `a salvo of ${results.length}`}: ${plural(hits, 'hit')}, ${misses} ${misses === 1 ? 'miss' : 'misses'}`;
+  const parts = [plural(hits, 'hit')];
+  if (blocked) parts.push(`${blocked} blocked`);
+  if (decoys) parts.push(plural(decoys, 'decoy'));
+  parts.push(`${misses} ${misses === 1 ? 'miss' : 'misses'}`);
+  return `${who} ${verb} ${ab ? ab.name : `a salvo of ${results.length}`}: ${parts.join(', ')}`;
 }
 
-// Void Torpedo hit: show whether each adjacent untargeted cell holds a ship section.
+// Void Torpedo hit: show whether each surrounding untargeted cell holds a ship section.
 function sensorReveal(r, c, byPlayer) {
   const board = byPlayer ? S.enemy : S.player, grid = byPlayer ? enemyGrid : playerGrid;
+  const wide = S.mods[byPlayer ? 'player' : 'enemy'].wideSensors;
   let found = 0;
-  for (const p of adjacentCells(r, c)) {
-    if (board.shots[p.r * 10 + p.c]) continue;
-    const ship = board.occ[p.r * 10 + p.c] >= 0;
+  for (const p of adjacentCells(r, c, wide)) {
+    if (board.shots[at(p.r, p.c)]) continue;
+    const ship = isContact(board, p.r, p.c);
     if (ship) found++;
     fx.ring(grid.cellToWorld(p.r, p.c, 0.3), ship ? new THREE.Color(3.5, 2, 0.4) : new THREE.Color(0.6, 2.2, 3.2), 2.6, 0.9, { thick: 0.09 });
     if (byPlayer) {
@@ -608,7 +836,7 @@ function sensorReveal(r, c, byPlayer) {
     else S.ai.noteClear(p.r, p.c);
   }
   audio.sfx('ping');
-  log(byPlayer ? `Torpedo sensors: ${plural(found, 'intact ship section')} next to ${coord(r, c)}.` : `Enemy torpedo sensors: ${found} of your ship sections found next to ${coord(r, c)}.`, byPlayer ? 'you' : '');
+  log(byPlayer ? `Torpedo sensors: ${plural(found, 'intact ship section')} next to ${coord(r, c)}.` : `Enemy torpedo sensors: ${plural(found, 'contact')} on your grid next to ${coord(r, c)}.`, byPlayer ? 'you' : '');
 }
 
 function scanFx(grid, o, hostile) {
@@ -621,41 +849,42 @@ function scanFx(grid, o, hostile) {
 
 // Recon Sweep: count intact sections in a 3×3 area. Does not end the turn.
 function playerScan(r, c) {
-  S.energy.player -= ABILITY.scan.cost;
-  S.abilityUsed = true; S.sel.ability = null; S.sel.queue = [];
+  S.energy.player -= cost('scan');
+  if (!S.mods.player.freeScan) S.abilityUsed = true;
+  S.sel.ability = null; S.sel.queue = [];
   const o = areaOrigin(r, c), cells = areaCells(r, c);
-  const count = cells.filter((p) => intactAt(S.enemy, p.r, p.c)).length;
+  const count = cells.filter((p) => isContact(S.enemy, p.r, p.c)).length;
   scanFx(enemyGrid, o, false);
   audio.sfx('scan');
   if (count) S.scans.push({ cells, left: count, marker: enemyGrid.addScan(o.r, o.c, count) });
   else for (const p of cells) clearCell(p.r, p.c);
   announce(count ? `${plural(count, 'SECTION')} DETECTED` : 'AREA CLEAR', 'miss');
   log(`Recon Sweep ${coord(o.r, o.c)}–${coord(o.r + 2, o.c + 2)}: ${plural(count, 'intact ship section')} detected.`, 'you');
-  banner('YOUR TURN', 'Select a cell on the hostile grid to fire');
+  banner('YOUR TURN', turnHint());
   renderPanels();
 }
 // Keep scan frames current: the count drops as you hit sections inside, and an area with 0 left is cleared.
 function updateScans() {
   S.scans = S.scans.filter((s) => {
-    const left = s.cells.filter((p) => intactAt(S.enemy, p.r, p.c)).length;
+    const left = s.cells.filter((p) => isContact(S.enemy, p.r, p.c)).length;
     if (left === 0) for (const p of s.cells) clearCell(p.r, p.c);
-    if (left === 0 || !s.cells.some(unshot(S.enemy))) { enemyGrid.disposeMarker(s.marker); return false; }
+    if (left === 0 || !s.cells.some(isOpen(S.enemy))) { enemyGrid.disposeMarker(s.marker); return false; }
     if (left !== s.left) { s.left = left; enemyGrid.setScanCount(s.marker, left); }
     return true;
   });
 }
 async function enemyScan(cell) {
-  S.energy.enemy -= ABILITY.scan.cost;
+  S.energy.enemy -= S.mods.enemy.costs.scan;
   const o = areaOrigin(cell.r, cell.c), cells = areaCells(cell.r, cell.c);
-  const count = cells.filter((p) => intactAt(S.player, p.r, p.c)).length;
+  const count = cells.filter((p) => isContact(S.player, p.r, p.c)).length;
   S.ai.noteScan(cells, count);
   scanFx(playerGrid, o, true);
   audio.sfx('scan');
   playerGrid.setTiles('scan', cells, new THREE.Color(2.4, 0.3, 0.25));
   announce('ENEMY RECON SWEEP', 'lost');
-  log(`Enemy Recon Sweep ${coord(o.r, o.c)}–${coord(o.r + 2, o.c + 2)}: ${count} of your intact ship sections detected.`);
+  log(`Enemy Recon Sweep ${coord(o.r, o.c)}–${coord(o.r + 2, o.c + 2)}: ${plural(count, 'contact')} on your grid.`);
   renderPanels();
-  await wait(1.8);
+  await wait(fast() ? 1.1 : 1.8);
   playerGrid.setTiles('scan', null);
 }
 
@@ -667,10 +896,10 @@ function hideTargeting() {
 
 // A click on a hostile cell during the player's turn.
 function targetClick({ r, c }) {
-  const ab = S.sel.ability, k = r * 10 + c, open = unshot(S.enemy);
+  const ab = S.sel.ability, k = at(r, c), open = isOpen(S.enemy);
   if (ab === 'scan') { playerScan(r, c); return; }
   if (ab === 'barrage') {
-    const cells = plusCells(r, c).filter(open);
+    const cells = barrageCells(r, c, S.mods.player).filter(open);
     if (!cells.length) { audio.sfx('error'); return; }
     playerAttack({ type: 'barrage', cells, cell: { r, c } }); return;
   }
@@ -699,10 +928,10 @@ function fireQueue() {
   playerAttack({ type: S.sel.ability === 'rapid' ? 'rapid' : 'salvo', cells: S.sel.queue.slice() });
 }
 function selectAbility(id) {
-  if (S.state !== 'player' || S.mode !== 'tactical' || S.cine) return;
+  if (S.state !== 'player' || mode() !== 'tactical' || S.cine) return;
   const a = ABILITY[id];
   if (S.sel.ability === id) { S.sel.ability = null; audio.sfx('click'); }
-  else if (!hasAbility(S.player, a) || S.abilityUsed || S.energy.player < a.cost) { audio.sfx('error'); S.helpAb = id; renderTactical(); return; }
+  else if (abilityBlock(a)) { audio.sfx('error'); S.helpAb = id; renderTactical(); return; }
   else { S.sel.ability = id; audio.sfx('select'); if (S.view !== 'target') goView('target', 1); }
   S.sel.queue = [];
   renderTactical();
@@ -717,27 +946,28 @@ function rotateLance() { S.sel.dir = (S.sel.dir + 1) % DIRS.length; audio.sfx('r
 
 // Why an ability cannot be used right now ('' when it can).
 function abilityBlock(a) {
-  if (!hasAbility(S.player, a)) return `${SHIP_TYPES.find((t) => t.id === a.ship).name} destroyed.`;
+  if (!hasAbility(S.player, a)) return `${shipType(a.ship).name} destroyed.`;
+  if (a.id === 'scan' && S.mods.player.noScan) return 'Disabled in this sector.';
   if (S.abilityUsed) return 'You already used an ability this turn.';
-  if (S.energy.player < a.cost) return `Needs ${a.cost} Energy. You have ${S.energy.player}.`;
+  if (S.energy.player < cost(a.id)) return `Needs ${cost(a.id)} Energy. You have ${S.energy.player}.`;
   return '';
 }
 function renderTactical() {
   const el = $('tactical');
-  const show = S.battle && S.mode !== 'classic' && !!S.player && S.state !== 'over';
+  const show = S.battle && mode() !== 'classic' && !!S.player && S.state !== 'over';
   el.classList.toggle('hidden', !show);
   if (!show) return;
-  const mine = S.state === 'player', tac = S.mode === 'tactical';
+  const mine = S.state === 'player', tac = mode() === 'tactical';
   const need = queueSize(), q = S.sel.queue.length;
   $('energy').classList.toggle('hidden', !tac);
   $('abilities').classList.toggle('hidden', !tac);
   if (tac) {
-    const e = S.energy.player;
-    $('energy').innerHTML = `<span>ENERGY</span><div class="epips">${Array.from({ length: ENERGY.max }, (_, i) => `<i class="${i < e ? 'on' : ''}"></i>`).join('')}</div><b>${e}/${ENERGY.max}</b>`;
+    const e = S.energy.player, max = S.mods.player.maxEnergy;
+    $('energy').innerHTML = `<span>ENERGY</span><div class="epips">${Array.from({ length: max }, (_, i) => `<i class="${i < e ? 'on' : ''}"></i>`).join('')}</div><b>${e}/${max}</b>`;
     $('abilities').innerHTML = ABILITIES.map((a, i) => {
       const lost = !hasAbility(S.player, a), off = !mine || !!abilityBlock(a);
-      const ship = SHIP_TYPES.find((t) => t.id === a.ship).name.toUpperCase();
-      return `<button class="abtn${S.sel.ability === a.id ? ' on' : ''}${off ? ' off' : ''}${lost ? ' lost' : ''}" data-ab="${a.id}"><i>${i + 1}</i><span class="an">${a.name.toUpperCase()}</span><span class="as">${ship}${lost ? ' DESTROYED' : ''}</span><b>${a.cost}</b></button>`;
+      const up = S.setup && Object.keys(S.run.upgrades).some((u) => UPGRADE[u].ship === a.ship);
+      return `<button class="abtn${S.sel.ability === a.id ? ' on' : ''}${off ? ' off' : ''}${lost ? ' lost' : ''}" data-ab="${a.id}"><i>${i + 1}</i><span class="an">${a.name.toUpperCase()}${up ? ' II' : ''}</span><span class="as">${shipType(a.ship).name.toUpperCase()}${lost ? ' DESTROYED' : ''}</span><b>${cost(a.id)}</b></button>`;
     }).join('');
   }
   const fire = $('btnFire');
@@ -749,28 +979,37 @@ function renderTactical() {
 }
 // One line of help: the hovered or selected ability, else the rule for this mode.
 function renderTacHelp() {
-  const mine = S.state === 'player', tac = S.mode === 'tactical', need = queueSize();
+  const mine = S.state === 'player', tac = mode() === 'tactical', need = queueSize(), m = S.mods.player;
   const a = ABILITY[S.helpAb] || ABILITY[S.sel.ability];
   let help;
   if (a) {
     const block = S.sel.ability === a.id ? '' : mine ? abilityBlock(a) : '';
-    help = `<b>${a.name.toUpperCase()}</b> · ${a.cost} Energy · ${a.desc}${a.id === 'rapid' ? ' Press FIRE or Enter when both are selected.' : ''}${a.id === 'lance' ? ' Press R to change direction.' : ''}${block ? ` <em>${block}</em>` : ''}`;
+    help = `<b>${a.name.toUpperCase()}</b> · ${cost(a.id)} Energy · ${abilityDesc(a)}${a.id === 'rapid' ? ' Press FIRE or Enter when all are selected.' : ''}${a.id === 'lance' ? ' Press R to change direction.' : ''}${block ? ` <em>${block}</em>` : ''}`;
   } else if (!mine) help = 'Enemy turn.';
-  else if (tac) help = `+${ENERGY.perTurn} Energy at the start of your turn, +${ENERGY.perHit} for each hit. 1 ability per turn. Keys 1–5 select an ability, Esc cancels.`;
-  else help = `Select ${plural(need, 'cell')}, then press FIRE or Enter. Click a selected cell to remove it.`;
+  else if (need > 1) help = `Select ${plural(need, 'cell')}, then press FIRE or Enter. Click a selected cell to remove it.${tac ? ' Or choose an ability instead.' : ''}`;
+  else if (tac) help = `${m.turnEnergy ? `+${m.turnEnergy} Energy at the start of your turn, +` : 'No Energy at the start of a turn. +'}${m.hitEnergy} for each hit. 1 ability per turn. Keys 1–5 select an ability, Esc cancels.`;
   $('tacHelp').innerHTML = help;
+}
+
+// Full cinematic or the quick version seen from the current view?
+function wantCine(side, type) {
+  if (S.cinematics !== 'key') return S.cinematics === 'all';
+  const k = `${side}:${type}`;
+  if (S.seen.has(k)) return false;
+  S.seen.add(k);
+  return true;
 }
 
 async function finishSinks(results, enemyShips) {
   for (const x of results) {
     if (!x.res.sunk) continue;
     const ship = x.res.ship;
-    await sinkCinematic(ship, enemyShips).catch(cineFailed);
+    await (S.cinematics === 'off' ? quickSink : sinkCinematic)(ship, enemyShips).catch(cineFailed);
     if (enemyShips) {
       for (const cell of ship.cells) { const m = enemyGrid.markerAt(cell.r, cell.c, 'hit'); if (m) m.userData.fill.material.color.setRGB(1.2, 0.4, 0.05); }
       log(`Enemy ${ship.type.name} "${ship.name}" destroyed.`, 'sunk');
     } else {
-      const ab = S.mode === 'tactical' ? ABILITIES.find((a) => a.ship === ship.type.id) : null;
+      const ab = mode() === 'tactical' ? ABILITIES.find((a) => a.ship === ship.type.id) : null;
       log(`${ship.name} destroyed.${ab ? ` ${ab.name} is no longer available.` : ''}`, 'sunk');
     }
     renderPanels();
@@ -781,20 +1020,19 @@ async function playerAttack(act) {
   if (S.state !== 'player') return;
   S.state = 'busy';
   hideTargeting();
-  const ab = ABILITY[act.type];
-  if (ab) { S.energy.player -= ab.cost; S.abilityUsed = true; }
+  const ab = ABILITY[act.type], m = S.mods.player;
+  if (ab) { S.energy.player -= cost(ab.id); S.abilityUsed = true; }
   S.sel.ability = null; S.sel.queue = []; S.helpAb = null;
   renderTactical();
-  const results = resolveAttack(S.enemy, act);
+  const results = resolveAttack(S.enemy, act, m);
   const hits = results.filter((x) => x.res.hit).length;
   // a lance is one slug: it counts as one shot however many cells it crosses
   S.stats.shots += act.type === 'lance' ? 1 : results.length;
-  S.stats.hits += hits;
-  gainEnergy('player', hits * ENERGY.perHit);
-  if (results.length === 1 && act.type !== 'lance') {
-    const x = results[0];
-    await firingCinematic(x.r, x.c, x.res, ab ? { shooter: shipById(S.player, ab.ship), label: ab.name.toUpperCase() } : {}).catch(cineFailed);
-  } else await volleyCinematic(act, results).catch(cineFailed);
+  S.stats.hits += act.type === 'lance' ? Math.min(1, hits) : hits;
+  gainEnergy('player', hits * m.hitEnergy + results.filter((x) => x.res.sunk).length * m.sinkEnergy);
+  if (!wantCine('player', act.type)) await quickAttack(act, results, true).catch(cineFailed);
+  else if (results.length === 1 && act.type !== 'lance') await firingCinematic(results[0], ab ? { shooter: shipById(S.player, ab.ship), label: ab.name.toUpperCase() } : {}).catch(cineFailed);
+  else await volleyCinematic(act, results).catch(cineFailed);
   settle(results, false);
   log(attackLog('You', act, results), hits ? 'hit' : 'you');
   if (act.type === 'torpedo' && results[0].res.hit) sensorReveal(results[0].r, results[0].c, true);
@@ -807,28 +1045,37 @@ async function playerAttack(act) {
 
 async function enemyTurn() {
   if (S.state === 'over') return;
-  banner('ENEMY TURN', 'Hostile fleet is targeting your vessels', true);
-  gainEnergy('enemy', ENERGY.perTurn);
+  const m = S.mods.enemy, open = isOpen(S.player);
+  banner('ENEMY TURN', 'The enemy is firing on your grid', true);
+  gainEnergy('enemy', m.turnEnergy);
   renderPanels();
-  await goView('fleet', 1.3);
+  await goView('fleet', fast() ? 0.7 : 1.3);
   audio.sfx('alarm');
-  await wait(0.5 + rand(0, 0.5));
+  await wait(fast() ? 0.2 : 0.5 + rand(0, 0.5));
   if (S.state === 'over') return;
-  let act = S.ai.plan({ mode: S.mode, energy: S.energy.enemy, abilities: ABILITIES.filter((a) => hasAbility(S.enemy, a)).map((a) => a.id), shots: aliveShips(S.enemy).length });
-  if (act.type === 'scan') { await enemyScan(act.cell); act = { type: 'shot', cells: [S.ai.choose()] }; }
+  const abilities = ABILITIES.filter((a) => hasAbility(S.enemy, a) && !(a.id === 'scan' && m.noScan)).map((a) => a.id);
+  let act = S.ai.plan({ mode: mode(), energy: S.energy.enemy, abilities, shots: mode() === 'salvo' ? aliveShips(S.enemy).length : 1 });
+  if (act.type === 'scan') { await enemyScan(act.cell); act = { type: 'shot', cells: S.ai.chooseMany(1) }; }
+  if (act.type === 'barrage') act.cells = barrageCells(act.cell.r, act.cell.c, m);
+  if (act.type !== 'lance') {
+    // never fire at a closed cell, whatever the AI believes
+    act.cells = act.cells.filter(open);
+    if (!act.cells.length) act = { type: 'shot', cells: pickCells(1, (r, c) => open({ r, c })) };
+  }
   const ab = ABILITY[act.type];
-  if (ab) S.energy.enemy -= ab.cost;
-  if (act.type === 'barrage') act.cells = plusCells(act.cell.r, act.cell.c).filter(unshot(S.player));
-  const results = resolveAttack(S.player, act);
-  for (const x of results) S.ai.record(x.r, x.c, x.res.sunk ? 'sunk' : x.res.hit ? 'hit' : 'miss', x.res.sunk ? x.res.ship.cells : null, x.res.sunk ? x.res.ship.len : 0);
+  if (ab) S.energy.enemy -= m.costs[ab.id];
+  const results = resolveAttack(S.player, act, m);
+  for (const { r, c, res } of results) {
+    if (res.blocked) S.ai.noteContact(r, c);
+    else S.ai.record(r, c, res.sunk ? 'sunk' : res.hit || res.decoy ? 'hit' : 'miss', res.sunk ? res.ship.cells : null, res.sunk ? res.ship.len : 0);
+  }
   const hits = results.filter((x) => x.res.hit).length;
   S.stats.enemyShots += act.type === 'lance' ? 1 : results.length;
-  S.stats.enemyHits += hits;
-  gainEnergy('enemy', hits * ENERGY.perHit);
-  if (results.length === 1 && act.type !== 'lance') {
-    const x = results[0];
-    await incomingCinematic(x.r, x.c, x.res, ab ? ab.name.toUpperCase() : '').catch(cineFailed);
-  } else await incomingVolley(act, results).catch(cineFailed);
+  S.stats.enemyHits += act.type === 'lance' ? Math.min(1, hits) : hits;
+  gainEnergy('enemy', hits * m.hitEnergy + results.filter((x) => x.res.sunk).length * m.sinkEnergy);
+  if (!wantCine('enemy', act.type)) await quickAttack(act, results, false).catch(cineFailed);
+  else if (results.length === 1 && act.type !== 'lance') await incomingCinematic(results[0], ab ? ab.name.toUpperCase() : '').catch(cineFailed);
+  else await incomingVolley(act, results).catch(cineFailed);
   settle(results, true);
   log(attackLog('Enemy', act, results), hits ? 'hit' : '');
   if (act.type === 'torpedo' && results[0].res.hit) sensorReveal(results[0].r, results[0].c, false);
@@ -856,8 +1103,10 @@ const WEAPON = {
   hostile: { n: 4, gap: 0.16, dur: 1.5, s: 1, color: 0xff3322 },
 };
 
-function salvo(kind, muzzles, target, { onImpact, onFirst, n, ctrl: path }) {
-  const W = WEAPON[kind], count = n || W.n;
+const QUICK_FLIGHT = 0.7;
+// quick: no charge-up and a short flight, for shots shown from the tactical view.
+function salvo(kind, muzzles, target, { onImpact, onFirst, n, ctrl: path, quick = false }) {
+  const W = quick ? { ...WEAPON[kind], charge: 0, gap: 0.07, dur: QUICK_FLIGHT } : WEAPON[kind], count = n || W.n;
   let arrived = 0, resolveAll;
   const all = new Promise((r) => (resolveAll = r));
   (async () => {
@@ -916,7 +1165,8 @@ function shooterDolly(shooter, toT, side) {
   }, ease.inOutSine);
 }
 
-async function firingCinematic(r, c, res, { shooter = chooseShooter(), label = '' } = {}) {
+async function firingCinematic(x, { shooter = chooseShooter(), label = '' } = {}) {
+  const { r, c, res } = x;
   setCine(true);
   const target = enemyGrid.cellToWorld(r, c, HOVER);
   shooter.aimAt(target);
@@ -945,22 +1195,10 @@ async function firingCinematic(r, c, res, { shooter = chooseShooter(), label = '
   };
   const { all, W } = salvo(kind, muzzles, target, {
     onFirst: (p) => { lead = p; },
-    onImpact: (pt, i) => {
+    onImpact: (pt) => {
       doCut();
-      if (res.hit) {
-        fx.explosion(pt, firstImpact ? 1.25 : 0.5, { noDebris: !firstImpact });
-        audio.sfx('explosion', { size: firstImpact ? 1.2 : 0.5 });
-        rig.shake(firstImpact ? 1.6 : 0.5);
-        if (firstImpact) {
-          flashScreen(0.18, 0.4);
-          markCell(enemyGrid, r, c, true);
-          res.ship.damage(res.seg, { silent: true });
-          announce('DIRECT HIT', 'hit');
-        }
-      } else {
-        fx.ripple(pt, firstImpact ? 1 : 0.45);
-        if (firstImpact) { audio.sfx('ripple'); markCell(enemyGrid, r, c, false); announce('MISS', 'miss'); }
-      }
+      impactFx(x, pt, firstImpact, false);
+      if (firstImpact) announceResults([x], false);
       firstImpact = false;
     },
   });
@@ -984,12 +1222,13 @@ async function firingCinematic(r, c, res, { shooter = chooseShooter(), label = '
     }
   }
   await all;
-  await wait(res.hit ? 1.6 : 1.3);
+  await wait(res.hit ? 1.6 : 1.1);
   shooter.resetAim();
   if (!res.sunk) { setCine(false); }
 }
 
-async function incomingCinematic(r, c, res, label = '') {
+async function incomingCinematic(x, label = '') {
+  const { r, c, res } = x;
   setCine(true);
   const target = playerGrid.cellToWorld(r, c, HOVER);
   caption(`WARNING · HOSTILE ${label || 'ORDNANCE'} INBOUND`, `IMPACT PROJECTED AT ${coord(r, c)}`, true);
@@ -1005,21 +1244,8 @@ async function incomingCinematic(r, c, res, label = '') {
   let first = true;
   const { all } = salvo('hostile', [origin], target, {
     onImpact: (pt) => {
-      if (res.hit) {
-        fx.explosion(pt, first ? 1.2 : 0.5, { noDebris: false });
-        audio.sfx('explosion', { size: first ? 1.1 : 0.5 });
-        rig.shake(first ? 1.8 : 0.6);
-        if (first) {
-          flashScreen(0.15, 0.4);
-          fx.shield(res.ship, pt);
-          res.ship.damage(res.seg);
-          markCell(playerGrid, r, c, true);
-          announce('HULL BREACH', 'lost');
-        }
-      } else {
-        fx.ripple(pt, first ? 1 : 0.45);
-        if (first) { audio.sfx('ripple'); markCell(playerGrid, r, c, false); announce('ENEMY MISSED', 'miss'); }
-      }
+      impactFx(x, pt, first, true);
+      if (first) announceResults([x], true);
       first = false;
     },
   });
@@ -1034,19 +1260,31 @@ const centroid = (pts) => pts.reduce((a, p) => a.add(p), V()).multiplyScalar(1 /
 
 // Effects for one resolved cell. `lead` is the first round to land on it; later rounds are lighter.
 function impactFx(x, pt, lead, onPlayer) {
-  const res = x.res;
+  const res = x.res, grid = onPlayer ? playerGrid : enemyGrid;
   if (res.hit) {
-    fx.explosion(pt, lead ? 1.15 : 0.5, { noDebris: !lead });
-    audio.sfx('explosion', { size: lead ? 1.0 : 0.5 });
-    rig.shake(lead ? 1.5 : 0.5);
+    fx.explosion(pt, lead ? 1.2 : 0.5, { noDebris: !lead });
+    audio.sfx('explosion', { size: lead ? 1.1 : 0.5 });
+    rig.shake(lead ? 1.6 : 0.5);
     if (!lead) return;
-    flashScreen(0.14, 0.4);
+    flashScreen(0.15, 0.4);
     if (onPlayer) { fx.shield(res.ship, pt); res.ship.damage(res.seg); }
     else res.ship.damage(res.seg, { silent: true });
-    markCell(onPlayer ? playerGrid : enemyGrid, x.r, x.c, true);
+    markCell(grid, x);
+  } else if (res.blocked) {
+    const c = new THREE.Color(0.7, 2.2, 4);
+    fx.ring(pt, c, lead ? 3 : 1.4, 0.7, { thick: 0.12, normal: V(0, 0.35, onPlayer ? -1 : 1).normalize() });
+    fx.sprite(pt, c, lead ? 5 : 2.5, 0.5, 1.5, 0.8);
+    fx.sparks(pt, lead ? 26 : 8, 9, new THREE.Color(1, 2.6, 5), 0.6, 0.2);
+    if (!lead) return;
+    audio.sfx('shieldhit');
+    rig.shake(0.5);
+    if (onPlayer) fx.shield(res.ship, pt); else markCell(grid, x);
+  } else if (res.decoy) {
+    fx.explosion(pt, lead ? 0.7 : 0.35, { noDebris: !lead });
+    if (lead) { audio.sfx('explosion', { size: 0.6 }); rig.shake(0.6); markCell(grid, x); }
   } else {
     fx.ripple(pt, lead ? 1 : 0.45);
-    if (lead) { audio.sfx('ripple'); markCell(onPlayer ? playerGrid : enemyGrid, x.r, x.c, false); }
+    if (lead) { audio.sfx('ripple'); markCell(grid, x); }
   }
 }
 
@@ -1054,17 +1292,86 @@ function impactFx(x, pt, lead, onPlayer) {
 async function lanceWake(results, grid, onPlayer) {
   for (const x of results) {
     const pt = grid.cellToWorld(x.r, x.c, HOVER);
-    if (x.res.hit) impactFx(x, pt, true, onPlayer);
-    else { fx.ripple(pt, 0.6); audio.sfx('lock'); markCell(grid, x.r, x.c, false); }
+    if (x.res.hit || x.res.blocked || x.res.decoy) impactFx(x, pt, true, onPlayer);
+    else { fx.ripple(pt, 0.6); audio.sfx('lock'); markCell(grid, x); }
     await wait(0.07);
   }
 }
 
-function volleyVerdict(results, onPlayer) {
-  const hits = results.filter((x) => x.res.hit).length;
-  if (onPlayer) announce(hits ? `${hits} HULL ${hits === 1 ? 'BREACH' : 'BREACHES'}` : 'ENEMY MISSED', hits ? 'lost' : 'miss');
-  else announce(hits ? plural(hits, 'HIT') : 'NO HITS', hits ? 'hit' : 'miss');
+// Headline for an attack. Returns the number of hits.
+function announceResults(results, onPlayer) {
+  const n = (k) => results.filter((x) => x.res[k]).length;
+  const hits = n('hit'), blocked = n('blocked'), decoys = n('decoy'), one = results.length === 1;
+  if (hits) announce(onPlayer ? (hits === 1 ? 'HULL BREACH' : `${hits} HULL BREACHES`) : one ? 'DIRECT HIT' : plural(hits, 'HIT'), onPlayer ? 'lost' : 'hit');
+  else if (blocked) announce(blocked === 1 ? 'SHOT BLOCKED' : `${blocked} SHOTS BLOCKED`, 'miss');
+  else if (decoys) announce('DECOY HIT', 'miss');
+  else announce(onPlayer ? 'ENEMY MISSED' : one ? 'MISS' : 'NO HITS', 'miss');
   return hits;
+}
+
+// Where a lance slug ends its flight: the last section it met, or past the far edge of the grid.
+function lanceEnd(grid, act, results) {
+  const last = results[results.length - 1], end = last.res.hit || last.res.blocked || last.res.decoy ? last : act.line[9];
+  return grid.cellToWorld(end.r, end.c, HOVER);
+}
+
+// Short version of any attack, seen from the tactical view: shots fly in from off screen, no letterbox.
+async function quickAttack(act, results, byPlayer) {
+  const grid = byPlayer ? enemyGrid : playerGrid;
+  const pts = results.map((x) => grid.cellToWorld(x.r, x.c, HOVER));
+  const ab = ABILITY[act.type], fleet = aliveShips(S.player);
+  const one = byPlayer && ab ? shipById(S.player, ab.ship) : null;
+  const origin = { pos: V(rand(-25, 25), rand(18, 30), -95), dir: V(0, -0.1, 1).normalize() };
+  if (ab) banner(byPlayer ? ab.name.toUpperCase() : `ENEMY ${ab.name.toUpperCase()}`, byPlayer ? `${one.name} is firing` : 'The enemy is firing on your grid', !byPlayer);
+  if (act.type === 'lance') {
+    const a = grid.cellToWorld(act.line[0].r, act.line[0].c, HOVER), dir = grid.cellToWorld(act.line[1].r, act.line[1].c, HOVER).sub(a).normalize();
+    let wake = null;
+    await salvo(byPlayer ? 'railgun' : 'hostile', byPlayer ? one.muzzles() : [origin], lanceEnd(grid, act, results), {
+      n: 1, quick: true, ctrl: a.clone().addScaledVector(dir, -14).setY(HOVER + 2.5), onImpact: () => { wake = lanceWake(results, grid, !byPlayer); },
+    }).all;
+    await wake;
+  } else {
+    const first = byPlayer && !one ? Math.floor(Math.random() * fleet.length) : 0;
+    await Promise.all(results.map((x, j) => (async () => {
+      if (j) await wait(j * 0.13);
+      const s = one || fleet[(first + j) % fleet.length], kind = byPlayer ? s.type.weapon : 'hostile';
+      let lead = true;
+      await salvo(kind, byPlayer ? s.muzzles() : [origin], pts[j], {
+        n: kind === 'laser' ? 3 : kind === 'railgun' || kind === 'torpedo' ? 1 : 2, quick: true,
+        onImpact: (pt) => { impactFx(x, pt, lead, !byPlayer); lead = false; },
+      }).all;
+    })()));
+  }
+  const hits = announceResults(results, !byPlayer);
+  if (hits) punchIn(centroid(pts.filter((_, j) => results[j].res.hit)));
+  await wait(hits ? 0.85 : results.some((x) => x.res.blocked) ? 0.7 : 0.4);
+}
+// Short push toward a hit and back.
+function punchIn(target) {
+  const p0 = rig.pos.clone(), l0 = rig.look.clone();
+  camTween(0.7, (_, p) => {
+    const k = Math.sin(Math.min(1, p * 1.15) * Math.PI) * 0.16;
+    rig.pos.lerpVectors(p0, target, k); rig.look.lerpVectors(l0, target, k);
+  }, ease.linear);
+}
+
+// Ship destruction without a cinematic (Cinematics: Off).
+async function quickSink(ship, isEnemy) {
+  const center = ship.root.getWorldPosition(V());
+  if (isEnemy) {
+    ship.root.visible = true;
+    audio.sfx('decloak');
+    await tween(0.4, (k) => ship.setOpacity(k));
+    ship.setOpacity(1);
+  }
+  for (let i = 0; i < ship.len; i++) fx.explosion(ship.segWorld(i), 0.6, { noSmoke: true, noDebris: true });
+  fx.explosion(center, 0.9 + ship.len * 0.12);
+  fx.ring(center, new THREE.Color(4, 3, 2), ship.len * 2.5, 1.6, { thick: 0.03 });
+  audio.sfx('sink');
+  rig.shake(2);
+  ship.breakApart();
+  announce(`${ship.type.name.toUpperCase()} ${isEnemy ? 'DESTROYED' : 'LOST'}`, isEnemy ? 'sunk' : 'lost');
+  await wait(1.5);
 }
 
 async function volleyCinematic(act, results) {
@@ -1108,8 +1415,7 @@ async function volleyCinematic(act, results) {
   if (act.type === 'lance') {
     // the slug swings in from the edge of the grid and finishes its flight along the row or column
     const line = act.line, a = enemyGrid.cellToWorld(line[0].r, line[0].c, HOVER), b = enemyGrid.cellToWorld(line[1].r, line[1].c, HOVER);
-    const dir = b.sub(a).normalize(), last = results[results.length - 1];
-    const end = last.res.hit ? pts[pts.length - 1] : enemyGrid.cellToWorld(line[9].r, line[9].c, HOVER).addScaledVector(dir, CELL);
+    const dir = b.sub(a).normalize(), end = lanceEnd(enemyGrid, act, results);
     let wake = null;
     await salvo('railgun', one.muzzles(), end, {
       ctrl: a.clone().addScaledVector(dir, -14).setY(HOVER + 2.5),
@@ -1129,7 +1435,7 @@ async function volleyCinematic(act, results) {
     doCut();
     await Promise.all(tasks);
   }
-  const hits = volleyVerdict(results, false);
+  const hits = announceResults(results, false);
   await wait(hits ? 1.7 : 1.3);
   for (const s of new Set(shooters)) s.resetAim();
   if (!results.some((x) => x.res.sunk)) setCine(false);
@@ -1161,7 +1467,7 @@ async function incomingVolley(act, results) {
       await salvo('hostile', [origin], pts[j], { n: 2, onImpact: (pt) => { impactFx(x, pt, lead, true); lead = false; } }).all;
     })()));
   }
-  const hits = volleyVerdict(results, true);
+  const hits = announceResults(results, true);
   await wait(hits ? 1.6 : 1.2);
   if (!results.some((x) => x.res.sunk)) setCine(false);
 }
@@ -1242,8 +1548,9 @@ async function gameOver(win) {
   S.battle = false;
   hideTargeting();
   renderTactical();
+  drawMap();
   audio.stinger(win);
-  banner(win ? 'VICTORY' : 'DEFEAT', win ? 'The hostile fleet has been annihilated' : 'Your fleet has been destroyed', !win);
+  banner(win ? 'VICTORY' : 'DEFEAT', win ? 'The enemy fleet is destroyed' : 'Your fleet is destroyed', !win);
   if (!win) {
     // reveal the surviving hostile vessels
     for (const s of S.enemy.ships) if (s.hits.size < s.len) { s.root.visible = true; s.setOpacity(0.55); }
@@ -1253,31 +1560,53 @@ async function gameOver(win) {
   const pct = (h, n) => (n ? Math.round((h / n) * 100) : 0);
   const accuracy = pct(st.hits, st.shots);
   const score = battleScore({
-    win, accuracy, turns: st.turns, difficulty: S.difficulty,
+    win, accuracy, turns: st.turns, difficulty: threat(),
     intact: S.player.ships.reduce((a, s) => a + s.len - s.hits.size, 0),
     enemyHit: S.enemy.ships.reduce((a, s) => a + s.hits.size, 0),
   });
-  const rec = recordBattle({ mode: S.mode, difficulty: S.difficulty, win, score, shots: st.shots });
-  $('goKicker').textContent = `${win ? 'ALL 5 ENEMY SHIPS DESTROYED' : 'ALL 5 OF YOUR SHIPS DESTROYED'} · ${modeName()} · ${S.difficulty.toUpperCase()}`;
+  const run = S.setup ? S.run : null;
+  const rec = recordBattle({ mode: run ? 'campaign' : S.mode, difficulty: run ? run.difficulty : S.difficulty, win, score, shots: st.shots });
+  const stage = run ? run.stage : 0;
+  if (run) {
+    finishBattle(run, win, score);
+    if (run.status === 'won' || run.status === 'lost') run.newBest = recordCampaign(run);
+    saveRun();
+  }
+  const where = run ? `MISSION ${stage + 1} OF ${STAGES}` : `${modeName()} · ${S.difficulty.toUpperCase()}`;
+  $('goKicker').textContent = `${win ? `ALL ${S.enemy.ships.length} ENEMY SHIPS DESTROYED` : 'ALL 5 OF YOUR SHIPS DESTROYED'} · ${where}`;
   $('goTitle').textContent = win ? 'VICTORY' : 'DEFEAT';
   $('goTitle').className = 'go-title ' + (win ? 'win' : 'lose');
   $('goStats').innerHTML = `<div>TURNS<b>${st.turns}</b></div><div>SHOTS FIRED<b>${st.shots}</b></div><div>ACCURACY<b>${accuracy}%</b></div><div>ENEMY ACCURACY<b>${pct(st.enemyHits, st.enemyShots)}%</b></div><div>SHIPS REMAINING<b>${aliveShips(S.player).length}</b></div><div>SCORE<b class="score">${score.toLocaleString()}</b></div>`;
   const notes = [];
+  if (run && !win) notes.push(run.status === 'lost' ? '<b>NO RESERVE FLEETS LEFT</b>' : `<b>${plural(run.reserves, 'RESERVE FLEET')} LEFT</b>`);
+  if (run && win && run.picks) notes.push(`<b>${plural(run.picks, 'UPGRADE')} TO CHOOSE</b>`);
   if (rec.newBest) notes.push('<b>NEW BEST SCORE</b>');
   else notes.push(`BEST SCORE ${rec.entry.bestScore.toLocaleString()}`);
   if (win && rec.entry.streak > 1) notes.push(`WIN STREAK ${rec.entry.streak}`);
   notes.push(rec.promoted ? `<b>PROMOTED TO ${rec.promoted.name.toUpperCase()}</b>` : `RANK ${rec.rank.name.toUpperCase()}`);
   $('goRecord').innerHTML = notes.join(' · ');
+  $('btnAgain').textContent = run ? 'CONTINUE CAMPAIGN' : 'NEW BATTLE';
   $('gameover').classList.add('show');
 }
-$('btnAgain').onclick = () => { audio.sfx('click'); $('gameover').classList.remove('show'); startGame(); };
-$('btnMenu').onclick = () => { audio.sfx('click'); cleanupGame(); showMenu(); };
-$('btnExit').onclick = () => {
-  if (S.cine || !['placing', 'player', 'over'].includes(S.state)) return;
+$('btnAgain').onclick = () => {
   audio.sfx('click');
-  if (S.state === 'over' || confirm('Abandon this engagement and return to the main menu?')) { S.state = 'menu'; cleanupGame(); showMenu(); }
+  $('gameover').classList.remove('show');
+  if (S.setup) { cleanupGame(); openCampaign(); } else startGame();
 };
-$('btnMute').onclick = () => { const m = audio.toggleMute(); $('btnMute').classList.toggle('off', m); };
+$('btnMenu').onclick = () => { audio.sfx('click'); cleanupGame(); showMenu(); };
+$('btnExit').onclick = async () => {
+  const ok = () => !S.cine && ['placing', 'player', 'over'].includes(S.state);
+  if (!ok()) return;
+  audio.sfx('click');
+  const text = S.setup ? 'Leave this battle? Your campaign is saved, and you can start this mission again.' : 'Leave this battle and return to the main menu? The battle will not be saved.';
+  if (S.state !== 'over' && !(await ask(text, 'LEAVE BATTLE'))) return;
+  if (!ok()) return;
+  const campaign = !!S.setup;
+  S.state = 'menu'; cleanupGame();
+  if (campaign) openCampaign(); else showMenu();
+};
+$('btnSettings').onclick = () => { audio.sfx('click'); openSettings(); };
+$('mapBox').onclick = () => toggleView();
 $('btnView').onclick = () => toggleView();
 $('btnFire').onclick = () => fireQueue();
 $('btnLanceRotate').onclick = () => { if (S.state === 'player' && S.sel.ability === 'lance') rotateLance(); };
@@ -1294,6 +1623,10 @@ function toggleView() {
   audio.sfx('click');
   goView(S.view === 'fleet' ? 'target' : 'fleet', 1.1);
 }
+
+// Keep the grid framed when the window is resized or a phone is rotated. During cinematics and the
+// enemy turn the camera is already moving, and the next view change frames it.
+addEventListener('resize', () => { if (!S.cine && ['player', 'placing'].includes(S.state)) goView(S.view, 0.25); });
 
 // ------------------------------------------------------------------ input
 const ray = new THREE.Raycaster();
@@ -1337,17 +1670,17 @@ function updateHover() {
       enemyGrid.setHover(o, 3, 3, COL_AIM);
       text = `SCAN ${coord(o.r, o.c)}–${coord(o.r + 2, o.c + 2)}`; ok = true;
     } else if (ab === 'barrage') {
-      pattern = plusCells(cell.r, cell.c).filter(unshot(S.enemy)); ok = pattern.length > 0;
+      pattern = barrageCells(cell.r, cell.c, S.mods.player).filter(isOpen(S.enemy)); ok = pattern.length > 0;
       text = ok ? `BARRAGE ${at} · ${plural(pattern.length, 'CELL')}` : `${at} · NO OPEN CELLS`;
     } else if (ab === 'lance') {
       const line = lineCells(cell.r, cell.c, S.sel.dir);
-      pattern = line.filter(unshot(S.enemy)); ok = pattern.length > 0;
+      pattern = line.filter(isOpen(S.enemy)); ok = pattern.length > 0;
       text = ok ? `LANCE ${lineName(line)} ${DIRS[S.sel.dir].arrow} · R ROTATES` : `${lineName(line)} · NO OPEN CELLS`;
     } else {
       single = true;
       const queued = q.some((p) => p.r === cell.r && p.c === cell.c);
       enemyGrid.setHover(cell, 1, 1, shot ? COL_OFF : COL_AIM);
-      if (shot) text = `${at} · ${shot === 3 ? 'NO SHIP HERE' : 'ALREADY TARGETED'}`;
+      if (shot) text = `${at} · ${shot === SHOT.CLEAR ? 'NO SHIP HERE' : shot === SHOT.ROCK ? 'ASTEROID' : 'ALREADY TARGETED'}`;
       else if (queued) text = `${at} · CLICK TO REMOVE`;
       else if (need > 1) text = q.length >= need ? `${plural(need, 'CELL')} SELECTED · PRESS FIRE` : `TARGET ${at} · ${q.length + 1}/${need}`;
       else text = `${ab === 'torpedo' ? 'TORPEDO' : 'TARGET'} ${at}`;
@@ -1377,6 +1710,17 @@ $('c').addEventListener('pointerdown', (e) => {
     if (S.view !== 'fleet') { goView('fleet', 1); return; }
     const cell = pickCell(playerGrid);
     const same = cell && S.place.hover && cell.r === S.place.hover.r && cell.c === S.place.hover.c;
+    if (S.place.idx < 0) { // fleet complete: click a ship to pick it up again
+      const i = cell ? S.player.occ[at(cell.r, cell.c)] : -1;
+      if (i < 0) return;
+      const ship = S.player.ships[i], n = SHIP_TYPES.indexOf(ship.type);
+      S.place.vertical = ship.cells[0].c === ship.cells[1].c;
+      S.place.hover = cell;
+      removePlayerShip(ship.type);
+      audio.sfx('rotate');
+      nextPlacementFor(n);
+      return;
+    }
     S.place.hover = cell; updateGhost();
     if (!touch || same) placeCurrent(); // touch: first tap previews, second tap places
   } else if (S.state === 'player' && S.view === 'target') {
@@ -1391,6 +1735,7 @@ $('c').addEventListener('pointerdown', (e) => {
 addEventListener('contextmenu', (e) => e.preventDefault());
 addEventListener('keydown', (e) => {
   if (e.target.tagName === 'INPUT') return;
+  if ($('modal').classList.contains('show')) { if (e.code === 'Escape') answerModal(false); return; }
   if (e.code === 'Space') {
     S.skip = true; e.preventDefault();
     if (document.activeElement && document.activeElement.tagName === 'BUTTON') document.activeElement.blur();
@@ -1405,7 +1750,7 @@ addEventListener('keydown', (e) => {
     if (e.code === 'Enter' || e.code === 'KeyF') { e.preventDefault(); fireQueue(); }
   }
   if (e.code === 'KeyV') toggleView();
-  if (e.code === 'KeyM') $('btnMute').click();
+  if (e.code === 'KeyM') { audio.toggleMute(); saveSettings(); }
 });
 addEventListener('keyup', (e) => { if (e.code === 'Space') S.skip = false; });
 addEventListener('blur', () => { S.skip = false; });
@@ -1443,7 +1788,7 @@ function frame(now, manual) {
   if (!manual) requestAnimationFrame(frame);
   const rdt = Math.max(0, Math.min(0.05, (now - last) / 1000));
   last = Math.max(last, now);
-  const scale = (S.cine ? (S.skip ? 4 : S.quick ? 2 : 1) : S.skip && S.state === 'busy' ? 3 : 1) * S.slowmo;
+  const scale = (S.cine ? (S.skip ? 4 : 1) : S.skip && S.state === 'busy' ? 3 : 1) * S.slowmo;
   const dt = rdt * scale;
   clock.time += dt;
   updateTasks(dt);
@@ -1453,7 +1798,7 @@ function frame(now, manual) {
   for (const s of S.parade) if (s.root.visible) s.update(dt, t);
   for (const side of [S.player, S.enemy]) if (side) for (const s of side.ships) s.update(dt, t);
   if (S.place.ghost) S.place.ghost.update(dt, t);
-  playerGrid.update(t); enemyGrid.update(t);
+  playerGrid.update(t, dt); enemyGrid.update(t, dt);
   if (reticle.visible) { reticle.userData.ring.rotation.z += dt * 2; reticle.scale.setScalar(1 + 0.05 * Math.sin(t * 6)); }
   updateHover();
   world.render(dt, t);
@@ -1461,4 +1806,4 @@ function frame(now, manual) {
 requestAnimationFrame(frame);
 
 // debug handle
-window.__bs = { S, world, fx, audio, startGame, targetClick, selectAbility, fireQueue, enemyGrid, playerGrid, frame };
+window.__bs = { S, world, rig, fx, audio, startGame, openCampaign, renderCampaign, targetClick, selectAbility, fireQueue, enemyGrid, playerGrid, frame };
